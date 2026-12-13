@@ -77,7 +77,7 @@ async function main() {
   if (args["max-low-checks"] !== undefined) cp.maxLowSimilarityChecks = Number(args["max-low-checks"]) || 0;
 
   const runName = String(args["run-name"] || "").trim() || defaultChunkPairingRunName(inputs, mode);
-  const outDir = String(args.out || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-cp`);
+  const outDir = String(args.out || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-chunk-pairing`);
 
   console.log(`运行名：${runName}`);
   console.log(`输出：${outDir}`);

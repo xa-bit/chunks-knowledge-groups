@@ -659,7 +659,7 @@ function bindReviewButtons(container, outDir, runName, onDone) {
 function showRelationDetail(r) {
   const pane = $("detail-pane");
   const outDir = $("browse-dir").value.trim();
-  const runName = outDir ? outDir.replace(/\/+$/, "").split("/").pop().replace(/-kg$/i, "") : "";
+  const runName = outDir ? outDir.replace(/\/+$/, "").split("/").pop().replace(/(-kg|-knowledge-groups)$/i, "") : "";
   const evList = (list) => (list || []).map((e) => `<div class="evidence-quote">${esc(clip(e, 260))}</div>`).join("") || '<span class="rel-item-meta">（无）</span>';
   const chapterFlag = r.crossChapter === true ? " · 跨章" : r.crossChapter === false ? " · 同章" : "";
   const chunkLabel = (id, idx) => `${esc(id || "无")}${Number.isFinite(idx) ? `（#${idx}）` : ""}`;
@@ -698,7 +698,7 @@ function renderGroupList() {
 function showGroupDetail(g) {
   const pane = $("detail-pane");
   const outDir = $("browse-dir").value.trim();
-  const runName = outDir ? outDir.replace(/\/+$/, "").split("/").pop().replace(/-kg$/i, "") : "";
+  const runName = outDir ? outDir.replace(/\/+$/, "").split("/").pop().replace(/(-kg|-knowledge-groups)$/i, "") : "";
   pane.innerHTML = `
     <div class="chunk-detail-title">${decisionBadge(g.decision === "accepted" ? "derived" : "rejected")} ${esc(g.groupTitle || g.groupId)} <span class="rel-item-meta">${esc(g.groupStructure || "")} · ${esc(g.scope === "cross_document" ? "跨教材组" : "教材内组")} · ${esc((g.documentIds || []).join(" × "))}</span></div>
     <div class="detail-section"><h4>中心机制</h4><div class="prop-block">${esc(g.centralMechanism || "（无）")}</div></div>
@@ -931,7 +931,7 @@ function bindEvents() {
   $("process-btn").addEventListener("click", startProcess);
   $("stop-btn").addEventListener("click", stopProcess);
   $("browse-btn").addEventListener("click", doBrowse);
-  $("browse-pick-btn").addEventListener("click", () => openPicker("out-dir", (dir) => { $("browse-dir").value = dir.endsWith("-kg") ? dir : dir; doBrowse(); }, $("browse-dir").value.trim()));
+  $("browse-pick-btn").addEventListener("click", () => openPicker("out-dir", (dir) => { $("browse-dir").value = dir; doBrowse(); }, $("browse-dir").value.trim()));
   $("browse-open-btn").addEventListener("click", async () => {
     const dir = $("browse-dir").value.trim();
     if (dir) await api("/api/open-dir", { dir });

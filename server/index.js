@@ -143,7 +143,7 @@ function startProcess(body, res) {
   }
 
   const runName = String(body.runName || "").trim() || (isStageA ? defaultChunkPairingRunName(inputs, mode) : defaultRunName(inputs, mode));
-  const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-${isStageA ? "cp" : "kg"}`);
+  const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-${isStageA ? "chunk-pairing" : "knowledge-groups"}`);
   const manifestExists = (() => {
     try {
       return fs.existsSync(path.join(outDir, isStageA ? "manifest.json" : outputPaths(outDir, runName).manifest));
@@ -218,12 +218,13 @@ function startProcess(body, res) {
 // ---------------------------------------------------------------------------
 
 /**
- * 解析实际产物目录：用户常直接选教材目录，产物在其下的 <stem>-kg/ 子目录里。
- * 目录本身无产物时——唯一含产物的 *-kg 子目录 → 自动进入；多个 → 返回候选列表让用户选。
+ * 解析实际产物目录：用户常直接选教材目录，产物在其下的 <stem>-knowledge-groups/（阶段 B）
+ * 或 <stem>-chunk-pairing/（阶段 A）子目录里；旧命名 *-kg 同样兼容。
+ * 目录本身无产物时——唯一含产物的子目录 → 自动进入；多个 → 返回候选列表让用户选。
  */
 function resolveRunDir(dir) {
   const hasOutput = (d) => {
-    const name = path.basename(d).replace(/-kg$/i, "");
+    const name = path.basename(d).replace(/(-kg|-knowledge-groups)$/i, "");
     const p = outputPaths(d, name);
     return fs.existsSync(p.relations) || fs.existsSync(p.meta) || fs.existsSync(p.partsDir);
   };
@@ -232,7 +233,7 @@ function resolveRunDir(dir) {
   try {
     subs = fs
       .readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && /-kg$/i.test(e.name))
+      .filter((e) => e.isDirectory() && /(-kg|-knowledge-groups)$/i.test(e.name))
       .map((e) => path.join(dir, e.name))
       .filter(hasOutput);
   } catch {
@@ -251,7 +252,7 @@ function browseRun(body, res) {
     return fail(res, 400, `该目录下有 ${resolved.candidates.length} 个运行产物目录（${resolved.candidates.join("、")}），请直接选择其中一个`);
   }
   outDir = resolved.dir;
-  const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/-kg$/i, "");
+  const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/(-kg|-knowledge-groups)$/i, "");
   const paths = outputPaths(outDir, runName);
   const readJsonl = (file) => {
     const rows = [];
@@ -473,7 +474,7 @@ const server = http.createServer(async (req, res) => {
           const saved = loadState();
           const settings = sanitizeSettings({ ...saved.settings, ...(body.settings || {}) });
           const runName = String(body.runName || "").trim() || defaultRunName(inputs, mode);
-          const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-kg`);
+          const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-knowledge-groups`);
           const result = await runKnowledgeGroups({ inputs, mode, outDir, runName, settings, force: body.force === true, log: (l) => console.log(l) });
           return ok(res, { result });
         }
@@ -546,7 +547,7 @@ const server = http.createServer(async (req, res) => {
 
       case "/api/review": {
         const outDir = String(body.outDir || "").trim();
-        const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/-kg$/i, "");
+        const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/(-kg|-knowledge-groups)$/i, "");
         const result = applyManualReview({ outDir, runName, kind: body.kind, id: body.id, action: body.action, note: body.note });
         if (!result.ok) return fail(res, 400, result.error);
         return ok(res, { review: reviewSummary(outDir, runName) });

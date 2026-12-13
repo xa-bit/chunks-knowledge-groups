@@ -56,7 +56,7 @@
         </div>
         <div class="settings-grid">
           <label class="field">
-            <span>输出目录（留空 = 首个输入旁的 &lt;run-name&gt;-kg/）</span>
+            <span>输出目录（留空 = 首个输入旁的 &lt;run-name&gt;-knowledge-groups/，阶段 A 为 &lt;run-name&gt;-chunk-pairing/）</span>
             <div class="field-row">
               <input type="text" id="output-dir" placeholder="" style="width: 360px" />
               <button id="pick-outdir-btn" class="secondary mini" type="button">选择目录…</button>
@@ -93,7 +93,7 @@
       <p class="hint">查看指定运行的 relations / groups，按教材、章节、scope、关系类型、判定、置信度、抽样通道、审阅状态筛选。人工审阅（接受 / 拒绝 / 待验证 / 备注）独立保存在 <code>review-state.json</code>，重跑不覆盖。完整推理链见产物目录 <code>audit.md</code>。</p>
       <div class="settings-grid">
         <label class="field">
-          <span>运行产物目录（&lt;run-name&gt;-kg）</span>
+          <span>运行产物目录（&lt;run-name&gt;-knowledge-groups，旧命名 -kg 兼容）</span>
           <div class="field-row">
             <input type="text" id="browse-dir" placeholder="" style="width: 420px" />
             <button id="browse-pick-btn" class="secondary mini" type="button">选择目录…</button>
@@ -200,7 +200,7 @@
         <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="set-dynamic" checked /> 动态调整各层预算（有界 0.5–2.0，不做接受率优化器）</label>
       </div>
 
-      <h3 class="field-label">阶段 A：chunk 整体概括配对（-chunk-knowledge.jsonl 输入时生效；相似度筛选 + 动态配额，产物 &lt;run-name&gt;-cp/ 为中间结果，供阶段 B 消费）</h3>
+      <h3 class="field-label">阶段 A：chunk 整体概括配对（-chunk-knowledge.jsonl 输入时生效；相似度筛选 + 动态配额，产物 &lt;run-name&gt;-chunk-pairing/ 为中间结果，供阶段 B 消费）</h3>
       <div class="check-grid">
         <label class="field"><span>相似度阈值 τ（embeddings cosine；词法回退时自动 ×0.2）</span><input type="text" id="cp-threshold" style="width: 90px" value="0.35" /></label>
         <label class="field"><span>配对密度 ρ（pairCap = ⌈ρ·min(Ca,Cb)⌉）</span><input type="text" id="cp-rho" style="width: 90px" value="1.5" /></label>
