@@ -274,8 +274,24 @@ function browseRun(body, res) {
       return null;
     }
   };
-  const meta = readJson(paths.meta);
-  if (!meta && !fs.existsSync(paths.relations)) return fail(res, 404, `该目录没有运行产物：${outDir}`);
+  // 阶段 A 产物（chunk-pairs/manifest，无 relations.jsonl）：返回阶段 A 视图
+  const stageA = fs.existsSync(path.join(outDir, "chunk-pairs.jsonl"));
+  const meta = readJson(paths.meta) || readJson(path.join(outDir, "manifest.json"));
+  if (!meta && !fs.existsSync(paths.relations) && !stageA) return fail(res, 404, `该目录没有运行产物：${outDir}`);
+  if (stageA) {
+    const st = readJson(path.join(outDir, "statistics.json")) || {};
+    return ok(res, {
+      stage: "A_chunk_pairing",
+      outDir,
+      runName,
+      statistics: st,
+      relations: [],
+      groups: [],
+      candidatesCount: readJsonl(path.join(outDir, "chunk-pairs.jsonl")).length,
+      review: reviewSummary(outDir, runName),
+      files: { audit: fs.existsSync(paths.audit), retained: fs.existsSync(path.join(outDir, "retained-pairs.jsonl")) },
+    });
+  }
   // 运行中浏览：parts 里的批次也可读
   const partsBatches = [];
   try {

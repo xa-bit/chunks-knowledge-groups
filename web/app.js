@@ -531,7 +531,17 @@ async function doBrowse() {
   $("browse-summary").textContent = "读取中…";
   try {
     browseData = await api("/api/browse", { outDir });
-    if (browseData.outDir) $("browse-dir").value = browseData.outDir; // 服务端可能自动探测进 <stem>-kg 子目录
+    if (browseData.outDir) $("browse-dir").value = browseData.outDir; // 服务端可能自动探测进产物子目录
+    if (browseData.stage === "A_chunk_pairing") {
+      // 阶段 A 产物：无节点级关系，展示配对统计并提示查看 audit.md
+      const st = browseData.statistics || {};
+      const totals = st.totals || {};
+      $("browse-summary").textContent = `阶段 A（chunk 配对）：候选 ${totals.candidates ?? "-"} · 判定 ${totals.checked ?? "-"} · 保留 ${totals.retained ?? "-"} 对 · ${st.combos ? st.combos.length : 0} 个教材组合（明细见目录内 audit.md）`;
+      $("browse-open-btn").classList.remove("hidden");
+      $("browse-stats").classList.add("hidden");
+      $("browse-layout").classList.add("hidden");
+      return;
+    }
     $("browse-summary").textContent = `${browseData.relations.length} 条关系 · ${browseData.groups.length} 个组 · 审阅 ${browseData.review.total}`;
     $("browse-open-btn").classList.remove("hidden");
     renderBrowseStats();
