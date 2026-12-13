@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>chunks-knowledge-groups · 知识点关系与知识组发现</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="app-header">
+    <h1>🔗 chunks-knowledge-groups</h1>
+    <p class="subtitle">科学知识点关系与知识组发现：读取 md-chunks-factual 的 <code>-knowledge.jsonl</code>，统计分层混合抽样探索候选配对（教材内 / 教材间），LLM 验证科学关系（explicit / derived / hypothesis / rejected），构建关系图并整合 3–5 点知识组，产物含 relations/groups/candidates JSONL + 统计 + 审计报告</p>
+    <details id="about-panel" class="about-panel">
+      <summary>项目结构与运行流程</summary>
+      <div id="about-body" class="about-body">加载中…</div>
+    </details>
+  </header>
+
+  <main class="container">
+    <!-- 任务 -->
+    <section class="card">
+      <h2>任务</h2>
+      <div class="scope-bar">
+        <label class="radio-field"><input type="radio" name="kg-mode" value="within-document" checked /> 教材内（一份 -knowledge.jsonl：同 chunk / 跨 chunk / 跨章节）</label>
+        <label class="radio-field"><input type="radio" name="kg-mode" value="cross-document" /> 教材间（两份及以上：只搜不同教材间的配对）</label>
+      </div>
+
+      <div id="folder-box">
+        <div class="settings-grid">
+          <label class="field">
+            <span>知识库根目录（递归扫描 -knowledge.jsonl）</span>
+            <div class="field-row">
+              <input type="text" id="scan-root" placeholder="/Users/xsc/d/try" style="width: 420px" />
+              <button id="pick-root-btn" class="secondary mini" type="button">选择目录…</button>
+            </div>
+          </label>
+        </div>
+        <div class="download-bar">
+          <button id="scan-btn" class="secondary">扫描知识库</button>
+          <span id="scan-summary" class="summary"></span>
+        </div>
+        <div class="field-row" style="margin-top: 10px; flex-wrap: wrap">
+          <span class="field-label" style="margin: 0">选择输入知识库（扫描结果下拉）：</span>
+          <select id="knowledge-select" class="browser-select" style="max-width: 520px"><option value="">（请先扫描知识库目录，或点下方「选择 -knowledge.jsonl 文件…」）</option></select>
+          <button id="knowledge-add-btn" class="secondary mini" type="button" disabled>添加为输入</button>
+        </div>
+      </div>
+
+      <div id="files-box" class="hidden">
+        <span class="field-label">已选输入（教材间模式需 ≥2 份；可继续用下拉或「选择文件…」追加）</span>
+        <div id="files-list" class="files-list"></div>
+        <div class="download-bar" style="margin-top: 8px">
+          <button id="files-add-btn" class="secondary" type="button">增加路径</button>
+          <button id="pick-files-btn" class="secondary" type="button">选择 -knowledge.jsonl 文件…</button>
+          <span id="files-summary" class="summary"></span>
+        </div>
+        <div class="settings-grid">
+          <label class="field">
+            <span>输出目录（留空 = 首个输入旁的 &lt;run-name&gt;-kg/）</span>
+            <div class="field-row">
+              <input type="text" id="output-dir" placeholder="" style="width: 360px" />
+              <button id="pick-outdir-btn" class="secondary mini" type="button">选择目录…</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>运行名（留空 = 按输入 stem 自动生成）</span>
+            <input type="text" id="run-name" placeholder="自动" style="width: 220px" />
+          </label>
+        </div>
+      </div>
+
+      <div class="download-bar">
+        <button id="preview-btn" class="secondary" disabled>预览候选总体（零 LLM）</button>
+        <button id="process-btn" class="primary" disabled>开始发现</button>
+        <button id="stop-btn" class="secondary hidden">停止</button>
+        <label class="checkbox-field"><input type="checkbox" id="force" /> 覆盖重跑（不勾选 = 断点续跑：已验证 pair 不重复调用，人工审阅保留）</label>
+        <span id="process-summary" class="summary"></span>
+      </div>
+      <ul id="task-list" class="download-list"></ul>
+      <div id="population-preview" class="hidden"></div>
+    </section>
+
+    <!-- 运行状态 -->
+    <section class="card">
+      <h2>运行状态</h2>
+      <div id="run-status" class="hint">尚未开始任务。候选抽样数量、模型验证数量、有效关系数量三者严格区分；停止条件状态实时显示。</div>
+      <div id="run-strata" class="hidden"></div>
+    </section>
+
+    <!-- 浏览结果 -->
+    <section class="card">
+      <h2>浏览（关系 + 知识组 + 人工审阅）</h2>
+      <p class="hint">查看指定运行的 relations / groups，按教材、章节、scope、关系类型、判定、置信度、抽样通道、审阅状态筛选。人工审阅（接受 / 拒绝 / 待验证 / 备注）独立保存在 <code>review-state.json</code>，重跑不覆盖。完整推理链见产物目录 <code>audit.md</code>。</p>
+      <div class="settings-grid">
+        <label class="field">
+          <span>运行产物目录（&lt;run-name&gt;-kg）</span>
+          <div class="field-row">
+            <input type="text" id="browse-dir" placeholder="" style="width: 420px" />
+            <button id="browse-pick-btn" class="secondary mini" type="button">选择目录…</button>
+          </div>
+        </label>
+      </div>
+      <div class="download-bar">
+        <button id="browse-btn" class="primary">浏览</button>
+        <button id="browse-open-btn" class="secondary hidden" type="button">打开产物目录</button>
+        <span id="browse-summary" class="summary"></span>
+      </div>
+      <div id="browse-stats" class="hidden"></div>
+      <div class="filter-bar" id="filter-bar">
+        <select id="f-textbook" class="browser-select"><option value="">全部教材</option></select>
+        <select id="f-scope" class="browser-select"><option value="">全部范围</option><option value="within_document">教材内</option><option value="cross_document">教材间</option><option value="same_chunk">同 chunk</option></select>
+        <select id="f-decision" class="browser-select"><option value="">全部判定</option><option value="explicit">explicit</option><option value="derived">derived</option><option value="hypothesis">hypothesis</option><option value="rejected">rejected</option></select>
+        <select id="f-reltype" class="browser-select"><option value="">全部关系类型</option></select>
+        <select id="f-channel" class="browser-select"><option value="">全部抽样通道</option><option value="uniform_random">uniform_random</option><option value="anchor_guided">anchor_guided</option><option value="diversity">diversity</option><option value="carried_over">carried_over</option></select>
+        <select id="f-confidence" class="browser-select"><option value="">全部置信</option><option value="high">high</option><option value="medium">medium</option><option value="low">low</option></select>
+        <select id="f-review" class="browser-select"><option value="">全部审阅状态</option><option value="pending">待复核</option><option value="manual_accepted">人工接受</option><option value="manual_rejected">人工拒绝</option><option value="manual_pending">人工待验证</option><option value="reviewed_confirmed">复核确认</option></select>
+        <input type="text" id="f-search" placeholder="搜索命题/机制文本…" style="width: 200px" />
+      </div>
+      <div id="browse-layout" class="browse-layout hidden">
+        <div>
+          <ul id="relation-list" class="chunk-list"></ul>
+          <h3 class="field-label">多知识组</h3>
+          <ul id="group-list" class="chunk-list" style="max-height: 280px"></ul>
+        </div>
+        <div id="detail-pane" class="chunk-detail"></div>
+      </div>
+
+      <h3 class="field-label">提示词预览（零 LLM 实例化）</h3>
+      <p class="hint">用当前输入的真实知识点构造示例 payload，按运行时同一 builder 实例化全部 5 条提示词，预览内容 = 真实模型输入。</p>
+      <div class="download-bar">
+        <button id="pprev-btn" class="secondary" disabled>生成提示词预览</button>
+        <span id="pprev-path" class="summary"></span>
+      </div>
+      <div class="field hidden" id="pprev-box">
+        <textarea id="pprev-text" rows="14" spellcheck="false"></textarea>
+      </div>
+    </section>
+
+    <!-- 文件选择弹窗 -->
+    <div id="pick-modal" class="pick-modal hidden">
+      <div class="pick-dialog">
+        <div class="pick-head">
+          <input type="text" id="pick-path" placeholder="/" style="flex: 1" />
+          <button id="pick-go-btn" class="secondary mini" type="button">前往</button>
+          <button id="pick-choose-btn" class="secondary mini" type="button">选择当前目录</button>
+          <button id="pick-close-btn" class="secondary mini" type="button">关闭</button>
+        </div>
+        <ul id="pick-list" class="pick-list"></ul>
+        <p class="hint" id="pick-hint">点击 📁 进入子目录，点击 📄 选择该 -knowledge.jsonl 文件。隐藏目录已过滤。</p>
+      </div>
+    </div>
+
+    <!-- 设置 -->
+    <section class="card">
+      <h2>设置（自动保存）</h2>
+      <details class="param-flow" open>
+        <summary>简易流程速览：每个参数负责哪个任务</summary>
+        <ol class="pf-steps">
+          <li><b>① 输入与预览</b>（零 LLM）：任务区扫描知识库 → 下拉选择输入 → 预览候选总体。<span class="pf-note">输出目录 / 运行名 / 覆盖重跑只影响产物落盘位置与续跑方式。知识点质量把关在上游 md-chunks-factual，本项目不再做参与度评估。</span></li>
+          <li><b>② 统计抽样</b>（零 LLM，决定探索哪些配对；教材内为单一配对池，不按 chunk/章节分层）：<code>随机种子</code>同 seed + 同配置可复现；<code>通道权重 uniform_random / anchor_guided / diversity</code>三类探索通道的配比；<code>每非空层最低抽样量</code>保证每个抽样层的覆盖底线；<code>每轮抽样候选数</code>每轮送入验证的批量节奏；<code>全局随机探索最低份额</code>防止退化成相似度排序器；<code>动态调整</code>按各层结果有界（0.5–2.0）再分配剩余预算。</li>
+          <li><b>③ 停止条件</b>（任一满足即停）：<code>目标有效配对数</code> / <code>目标知识组数</code> / <code>最多验证候选数</code> / <code>token 预算上限</code>（0 = 不设或不限）。</li>
+          <li><b>④ 成对关系验证</b>（primary 模型，核心 LLM 步骤）：<code>关系验证每批对数</code>=每次 LLM 调用验证几对（批间错误隔离）；<code>附带 chunk 正文 + 截断字符</code>=给模型额外上下文以核对逐字证据（-chunks.jsonl 可用时）。<span class="pf-note">每条候选/关系都逐对记录 chunk 来源（chunkId/chunkIndex）与是否跨 chunk / 跨章。</span></li>
+          <li><b>⑤ 关系二次复核</b>（可选，judge 模型）：<code>复核开关 + 复核批大小</code>——对 accepted/hypothesis 检查过度因果 / 概念误解 / 方向错误 / 类比当物理。</li>
+          <li><b>⑥ 组发现与整合验证</b>（primary 模型）：从验证边发现 3–5 点知识组并做整合验证。<code>组规模 min–max</code>=每组知识点数；<code>组候选上限 / 单枢纽上限</code>=防组合爆炸、防单个高连接节点垄断；<code>组每批数</code>=每次 LLM 验证几组。</li>
+          <li><b>⑦ 组二次复核</b>（可选，judge 模型）：开关即可，对已通过组复核整合必要性。</li>
+          <li><b>⑧ 落盘与人工审阅</b>：全部判定（含 rejected）落盘 relations/groups/candidates + 统计 + audit/review md；浏览页人工审阅独立存 <code>review-state.json</code>，重跑不覆盖。</li>
+        </ol>
+        <p class="pf-note">模型槽位：<code>primary</code> 负责 ④⑥（关系验证 / 组整合），<code>judge</code> 负责 ⑤⑦（两项可选复核）。</p>
+      </details>
+
+      <h3 class="field-label">模型（本地 llama-server 请在外部自行启动；接口地址 OpenAI 兼容）</h3>
+      <div id="models-box"></div>
+
+      <div class="import-models-box">
+        <div class="field-row" style="margin-top: 10px; flex-wrap: wrap">
+          <span class="field-label" style="margin: 0">从其他项目迁移模型设置（自动检测同级项目的 <code>server/state.json</code>）：</span>
+          <select id="import-project-select" class="browser-select"><option value="">（检测中…）</option></select>
+          <button id="import-refresh-btn" class="secondary mini" type="button">重新检测</button>
+        </div>
+        <div id="import-mapping" class="settings-grid" style="margin-top: 8px"></div>
+        <div class="field-row" style="margin-top: 8px">
+          <button id="import-apply-btn" class="secondary mini" type="button" disabled>导入模型设置</button>
+          <span id="import-summary" class="summary"></span>
+        </div>
+      </div>
+
+      <h3 class="field-label">统计抽样</h3>
+      <div class="settings-grid">
+        <label class="field"><span>随机种子（同 seed + 同配置可复现抽样顺序）</span><input type="text" id="set-seed" style="width: 130px" /></label>
+        <label class="field"><span>通道权重：uniform_random</span><input type="text" id="set-w-uniform" style="width: 90px" /></label>
+        <label class="field"><span>通道权重：anchor_guided</span><input type="text" id="set-w-anchor" style="width: 90px" /></label>
+        <label class="field"><span>通道权重：diversity</span><input type="text" id="set-w-diversity" style="width: 90px" /></label>
+        <label class="field"><span>每非空层最低抽样量</span><input type="text" id="set-min-stratum" style="width: 90px" /></label>
+        <label class="field"><span>每轮抽样候选数</span><input type="text" id="set-round-size" style="width: 90px" /></label>
+        <label class="field"><span>目标有效配对数（0 = 不设）</span><input type="text" id="set-target-pairs" style="width: 90px" /></label>
+        <label class="field"><span>目标知识组数（0 = 不设）</span><input type="text" id="set-target-groups" style="width: 90px" /></label>
+        <label class="field"><span>最多验证候选数（0 = 不限）</span><input type="text" id="set-max-checks" style="width: 90px" /></label>
+        <label class="field"><span>token 预算上限（0 = 不限）</span><input type="text" id="set-token-budget" style="width: 110px" /></label>
+        <label class="field"><span>全局随机探索最低份额（防退化排序器）</span><input type="text" id="set-floor" style="width: 90px" /></label>
+        <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="set-dynamic" checked /> 动态调整各层预算（有界 0.5–2.0，不做接受率优化器）</label>
+      </div>
+
+      <h3 class="field-label">阶段</h3>
+      <div class="check-grid">
+        <label class="checkbox-field"><input type="checkbox" id="st-pair-review" /> 关系二次复核（judge 复核 accepted/hypothesis，批 <input type="text" id="st-pair-review-bs" style="width: 46px" value="8" />）</label>
+        <label class="checkbox-field"><input type="checkbox" id="st-groups" checked /> 多知识组发现与整合验证（primary，批 <input type="text" id="st-group-bs" style="width: 46px" value="4" />）</label>
+        <label class="checkbox-field"><input type="checkbox" id="st-group-review" /> 组二次复核（judge 复核已通过组）</label>
+        <label class="field"><span>关系验证每批对数</span><input type="text" id="st-pair-bs" style="width: 60px" value="8" /></label>
+        <label class="field"><span>组规模（min–max）</span><span><input type="text" id="st-group-min" style="width: 46px" value="3" /> – <input type="text" id="st-group-max" style="width: 46px" value="5" /></span></label>
+        <label class="field"><span>组候选上限 / 单枢纽上限</span><span><input type="text" id="st-group-cap" style="width: 60px" value="60" /> / <input type="text" id="st-group-hub" style="width: 60px" value="12" /></span></label>
+        <label class="checkbox-field"><input type="checkbox" id="st-ctx-content" checked /> 验证时附带 chunk 正文（-chunks.jsonl 可用时；每块截 <input type="text" id="st-ctx-chars" style="width: 70px" value="6000" /> 字符）</label>
+      </div>
+
+      <h3 class="field-label">提示词库（单一事实源：server/prompts.js；预览 = 运行时同一 builder）</h3>
+      <div class="download-bar">
+        <select id="prompt-lib-select"></select>
+        <span id="prompt-lib-summary" class="summary"></span>
+      </div>
+      <p id="prompt-lib-desc" class="hint"></p>
+      <div class="field">
+        <textarea id="prompt-lib-text" rows="16" readonly spellcheck="false"></textarea>
+      </div>
+    </section>
+
+    <!-- 日志 -->
+    <section class="card">
+      <h2>处理日志</h2>
+      <div class="download-bar">
+        <button id="clear-log-btn" class="secondary">清空日志</button>
+      </div>
+      <ul id="process-log" class="download-list process-log"></ul>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <p>链路：md-chunks-factual（3219，切分+知识提取）→ <strong>chunks-knowledge-groups</strong>（3221，关系与知识组发现）→ chunks-q-factual（3218）/ q-a-factual（3220，问题与答案生成）</p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

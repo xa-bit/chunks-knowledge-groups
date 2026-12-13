@@ -1,0 +1,290 @@
+"use strict";
+
+/**
+ * chunks-knowledge-groups 提示词——本项目的单一事实源（Single Source of Truth）。
+ * 运行时（validate-pairs/validate-groups）、提示词库、审计共用同一份定义。
+ *
+ * 四条提示词：
+ *   PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN     成对科学关系验证（本项目最重要的 LLM 阶段）
+ *   PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN         关系二次复核（可选 judge）
+ *   MULTI_GROUP_INTEGRATION_PROMPT_EN              多知识组整合验证（Step 6 改造）
+ *   MULTI_GROUP_REVIEW_PROMPT_EN                   知识组二次复核（可选 judge）
+ * （个体关系参与度评估已移除：知识点质量把关属于上游 md-chunks-factual。）
+ *
+ * 设计约束：提示词不要求两个知识点有术语重合；教材间模式必须说明科学桥接机制；
+ * 不得把模型背景知识冒充教材原文证据；hypothesis 必须标注推测性质。
+ */
+
+/** 证据与判定严格性的共用规则块（关系/组验证共用） */
+const EVIDENCE_GROUNDING_EN = `### Evidence grounding
+
+1. "explicit" decisions require quotes that appear VERBATIM in the supplied source text or in the knowledge points' own source_evidence. Never paraphrase a quote and present it as verbatim.
+2. Never present model background knowledge as source-text evidence. Background knowledge may support a "derived" reasoning chain or a "hypothesis" only.
+3. "derived" decisions require a complete reasoning chain: every inferential step must follow from the supplied propositions or well-established science, with no single leaps of logic.
+4. "hypothesis" decisions must be explicitly speculative: state what evidence or bridging mechanism is missing.
+5. "rejected" decisions must record the specific reason (no plausible mechanism, forced analogy, mere term similarity, contradiction with the source, etc.).`;
+
+/** relation_type 受控枚举说明（§8.4）。structural_analogy ≠ 物理机制相同。 */
+const RELATION_TYPE_GUIDE_EN = `### relation_type (choose exactly one)
+
+- causal_mechanism: A causally influences B through an identifiable physical/biogeochemical mechanism.
+- shared_process: both knowledge points are governed by the same underlying process.
+- common_driver: an external factor controls both knowledge points.
+- input_output: the output of one knowledge point's system is the input of the other's.
+- feedback: A affects B and B affects A (closure).
+- scale_coupling: the knowledge points describe the same phenomenon at coupled spatial/temporal scales.
+- spatial_temporal_coupling: co-occurrence in space or time with a physical reason.
+- constraint_parameter: one knowledge point constrains a parameter/condition of the other.
+- material_transfer: a substance (carbon, sediment, nutrients, heat) moves between the two systems.
+- dependency: B requires a quantity, concept, or condition established by A (no direct causal claim).
+- structural_analogy: similar mathematical/structural form WITHOUT identical physics. Do not use this when a physical mechanism is actually shared.
+- methodological_connection: the same method, measurement principle, or analysis technique connects them.
+- other: none of the above fits. Do not force a type onto a weak relation.`;
+
+// ---------------------------------------------------------------------------
+// 1. 成对科学关系验证（本项目最重要的 LLM 阶段）
+// 占位符：{{mode_directive}} 模式指令；{{pair_candidates}} 候选对清单；{{contextText}} 上下文
+// ---------------------------------------------------------------------------
+
+/** 教材内模式指令（within-document） */
+const MODE_WITHIN_DIRECTIVE_EN = `## Run mode: WITHIN-DOCUMENT
+
+All knowledge points come from the SAME textbook. Pairs may come from the same chunk, different chunks of the same chapter, or distant chapters. Distant-chapter pairs are intentional: many scientific connections (shared mechanisms, shared controlling factors, quantitative links) only appear when far-apart theory sections are combined. Do NOT judge a pair as implausible merely because the two points are far apart in the document.`;
+
+/** 教材间模式指令（cross-document） */
+const MODE_CROSS_DIRECTIVE_EN = `## Run mode: CROSS-DOCUMENT
+
+The two knowledge points come from DIFFERENT textbooks (different document_id). Rules:
+1. Do NOT treat the pair as the same mechanism merely because terminology matches; different textbooks may use similar terms for different scopes.
+2. Cross-disciplinary connections are explicitly welcome (e.g., marine biogeochemistry × coastal dynamics): a shared physical process, a material transfer, or a scale coupling across domains is a valid bridge.
+3. Term overlap is NOT required. Two points with no shared entities may still be scientifically connected through a common driver, a shared process, or an input-output chain.
+4. For every non-rejected decision you MUST state the scientific bridging mechanism (mechanistic_bridge) explicitly: what physically/mathematically connects the two systems.
+5. Do not silently assume quantities defined in one textbook transfer to the other; note transferability in limitations when uncertain.`;
+
+const PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN = `# Role: Pairwise Scientific Relationship Validation Expert
+
+{{mode_directive}}
+
+## Task
+
+For EACH candidate pair below, decide whether a meaningful scientific relation exists between knowledge point A and knowledge point B, and classify it. Evaluate with mechanism-level rigor; surface similarity is not a relation.
+
+## Judgement targets (per pair)
+
+1. Does a scientific relation exist at all?
+2. Is the linking mechanism scientifically plausible (mechanistic_bridge)?
+3. Is it direct, indirect (via a chain), or a cross-disciplinary bridge?
+4. Is there a definite direction?
+5. Why should these two points be connected (scientific rationale)?
+6. Does the relation add integration value beyond either point alone?
+7. Is there an obvious logical leap?
+8. Is it merely terminological similarity or a surface analogy?
+9. What evidence supports it?
+10. What uncertainties remain?
+
+## Decision (choose exactly one)
+
+- "explicit": the source text itself directly establishes the relation between the two points' content. Requires verbatim evidence quotes. (In practice most pairs will not be explicit; do not stretch this.)
+- "derived": a complete, explicit scientific mechanism/chain can be derived from the supplied propositions plus well-established science. State every step.
+- "hypothesis": a plausible scientific connection exists, but the bridging mechanism or evidence is incomplete. Mark clearly as speculative.
+- "rejected": no meaningful relation, forced connection, or mere surface/terminological similarity. Record the reason.
+
+Do not inflate decisions to please target quotas. A high rejected rate is acceptable and expected in random exploration.
+
+${RELATION_TYPE_GUIDE_EN}
+
+direction: "A_TO_B" | "B_TO_A" | "BIDIRECTIONAL" | "UNDIRECTED" (UNDIRECTED only for genuinely symmetric relations like structural_analogy or shared_process).
+
+bridge_evidence_type: "source_text" (quotes from supplied text) | "derived_chain" (explicit reasoning from supplied propositions) | "background_knowledge" (established science, hypothesis only).
+
+integration_value: high / medium / low — would connecting these points enable a multi-point integrated understanding later?
+
+${EVIDENCE_GROUNDING_EN}
+
+## Output
+
+Return valid JSON only, exactly one verdict per candidate_id:
+
+{"pair_verdicts":[{"candidate_id":"<id>","decision":"derived","relation_type":"material_transfer","direction":"A_TO_B","relationship":"one-sentence statement of the relation","mechanistic_bridge":"the concrete linking mechanism","scientific_rationale":"why these points should be connected","evidence_a":[],"evidence_b":[],"bridge_evidence_type":"derived_chain","integration_value":"medium","confidence":"medium","limitations":[],"uncertainties":[],"reason":"one short sentence"}]}
+
+- evidence_a / evidence_b: verbatim quotes supporting A's and B's side (may be empty for hypothesis/rejected; required non-empty for explicit; recommended for derived).
+- No extra fields. No markdown fences outside JSON.
+
+## Candidate Pairs
+{{pair_candidates}}
+
+## Source Context (per chunk, optional; authoritative for explicit/derived grounding)
+{{contextText}}`;
+
+// ---------------------------------------------------------------------------
+// 2. 关系二次复核（可选，judge 模型）
+// 占位符：{{relations}} 待复核关系清单；{{contextText}} 上下文
+// ---------------------------------------------------------------------------
+
+const PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN = `# Role: Independent Relationship Review Judge
+
+## Task
+
+You are an independent reviewer auditing pairwise scientific relation decisions made by another model. For each relation below, verify the decision against the source context. Be strict: random exploration produces many plausible-looking but weak relations.
+
+Check specifically:
+1. Over-causation: is a causal/directional claim asserted beyond what the mechanism supports?
+2. Concept misuse: are the two knowledge points' concepts understood correctly (or has the original model conflated same-named but distinct concepts)?
+3. Direction: is A_TO_B / B_TO_A actually right?
+4. Evidence: do the quoted evidence passages genuinely support the claimed relation?
+5. Analogy vs physics: has a structural/mathematical analogy been presented as a shared physical mechanism?
+
+## review_decision (choose exactly one)
+
+- "confirm": decision and content are sound.
+- "downgrade_to_hypothesis": the relation is plausible but over-claimed (e.g., derived without a complete chain, or explicit without verbatim support). Only applicable when the current decision is explicit or derived.
+- "reject": the relation does not hold (over-causation, misunderstanding, forced analogy, unsupported).
+- "revise": the relation holds but fields need correction; supply corrected fields (relationship / mechanistic_bridge / relation_type / direction).
+
+## Output
+
+Return valid JSON only, exactly one review per candidate_id:
+
+{"relation_reviews":[{"candidate_id":"<id>","review_decision":"confirm","corrected_relationship":"","corrected_mechanistic_bridge":"","corrected_relation_type":"","corrected_direction":"","reason":"one short sentence"}]}
+
+Leave corrected_* fields as empty strings unless review_decision is "revise" (fill only what changes; use the relation_type enum from the original task). No extra fields.
+
+## Relations to Review
+{{relations}}
+
+## Source Context (authoritative)
+{{contextText}}`;
+
+// ---------------------------------------------------------------------------
+// 3. 多知识组整合验证（Step 6 改造）
+// 占位符：{{candidate_groups}} 候选组清单；{{contextText}} 上下文
+// ---------------------------------------------------------------------------
+
+const MULTI_GROUP_INTEGRATION_PROMPT_EN = `# Role: Multi-Knowledge Group Integration Validation Expert
+
+## Task
+
+For EACH candidate group below (3-5 knowledge points connected by validated relations), decide whether the group forms a genuine scientific whole whose integrated understanding exceeds the sum of its pairwise relations. A group must NOT pass merely because it is connected on the graph.
+
+## Judgement targets (per group)
+
+1. Do the members truly constitute one integral system/chain/question?
+2. Is there a common mechanism or logical thread through ALL nodes (central_mechanism)?
+3. Is every member necessary? If one node were removed, would the integrated explanation be substantially weakened?
+4. Is the group merely a loose list of related points?
+5. Do any member relations contradict each other?
+6. Is there sufficient evidence for the whole?
+7. Does the group provide scientific explanatory value beyond each pair separately?
+
+## group_structure (choose exactly one)
+
+- causal_chain: A→B→C… a directional causal chain through all members.
+- mechanistic_chain: a multi-step mechanism carried across members.
+- convergent_process: multiple members converge on one outcome.
+- divergent_process: one member drives multiple outcomes.
+- coupled_processes: two or more processes mutually coupled (e.g., biology × physics).
+- feedback_loop: relations close a loop.
+- mathematical_derivation_chain: quantities/formulas chain into a derivation.
+- system_level_integration: members assemble into a system-level view.
+- cross_document_bridge: members from different textbooks integrate into one bridge structure.
+- other
+
+## node_roles
+
+For every member, assign role: "driver" | "mediator" | "outcome" | "constraint" | "context", plus a one-phrase contribution.
+
+${EVIDENCE_GROUNDING_EN}
+
+## Output
+
+Return valid JSON only, exactly one verdict per group_id:
+
+{"group_verdicts":[{"group_id":"<id>","approved":true,"approved_node_ids":[],"approved_relation_ids":[],"group_structure":"mechanistic_chain","group_title":"short title","integrated_explanation":"how the members integrate into one scientific whole (2-4 sentences)","central_mechanism":"the common thread","node_roles":[{"node_id":"<nodeId>","role":"mediator","contribution":"..."}],"integration_necessity":"why the group exceeds its pairs","evidence":[],"confidence":"medium","limitations":[],"reason":"one short sentence"}]}
+
+- approved=false when the group fails the integration bar (loose list, decorative members, contradictions, weak evidence). Record the reason; do not force approval.
+- approved_node_ids ⊆ member node ids; approved_relation_ids ⊆ supplied relation ids. A valid group needs ≥3 nodes and ≥2 relations.
+- No extra fields. No markdown fences outside JSON.
+
+## Candidate Groups
+{{candidate_groups}}
+
+## Source Context (per chunk, optional; authoritative)
+{{contextText}}`;
+
+// ---------------------------------------------------------------------------
+// 4. 知识组二次复核（可选，judge 模型）
+// 占位符：{{groups}} 待复核组清单；{{contextText}} 上下文
+// ---------------------------------------------------------------------------
+
+const MULTI_GROUP_REVIEW_PROMPT_EN = `# Role: Group Integration Review Judge
+
+## Task
+
+You are an independent reviewer auditing multi-knowledge-group integration decisions made by another model. For each approved group below, verify:
+
+1. Over-integration: has a loose collection been dressed up as one "system"?
+2. Decorative members: does every member genuinely contribute, or are some filler?
+3. Unsupported edges: does every relation used by the group hold at its claimed strength?
+4. Internal contradiction: do members or relations conflict?
+5. Value: does the integrated explanation really exceed the pairwise relations?
+
+## review_decision (choose exactly one)
+
+- "confirm": group stands as approved.
+- "trim_members": group is integral but contains decorative members; supply the trimmed member list.
+- "reject": the group fails integration (over-integration, contradictions, no added value).
+- "revise": group stands but title/explanation/mechanism/structure need correction; supply corrected fields.
+
+## Output
+
+Return valid JSON only, exactly one review per group_id:
+
+{"group_reviews":[{"group_id":"<id>","review_decision":"confirm","corrected_node_ids":[],"corrected_group_title":"","corrected_integrated_explanation":"","corrected_central_mechanism":"","corrected_group_structure":"","reason":"one short sentence"}]}
+
+Leave corrected_* fields empty unless review_decision is "trim_members" / "revise" (fill only what changes; group_structure uses the original enum). No extra fields.
+
+## Groups to Review
+{{groups}}
+
+## Source Context (authoritative)
+{{contextText}}`;
+
+/** 从 LLM 输出中提取 JSON（容忍 ```json 围栏、前后杂讯、思考标签） */
+function extractJson(text) {
+  const { extractJsonFromLLMOutput } = require("./llm-util");
+  const parsed = extractJsonFromLLMOutput(String(text || ""));
+  return parsed === undefined ? null : parsed;
+}
+
+/** 简易模板替换：{{key}} */
+function fillTemplate(template, params) {
+  return require("./util").fillTemplate(template, params);
+}
+
+/** 紧凑 JSON 序列化（注入提示词的清单/候选块） */
+function jsonBlock(value) {
+  return JSON.stringify(value ?? null, null, 1);
+}
+
+/** 运行时提示词常量表（promptlibrary / selftest 单一事实源守护用） */
+const PROMPT_REGISTRY = [
+  { key: "PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN", title: "成对科学关系验证", stage: "pair_validation", editable: false, value: PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN },
+  { key: "PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN", title: "关系二次复核（可选）", stage: "pair_review", editable: false, value: PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN },
+  { key: "MULTI_GROUP_INTEGRATION_PROMPT_EN", title: "多知识组整合验证", stage: "group_integration", editable: false, value: MULTI_GROUP_INTEGRATION_PROMPT_EN },
+  { key: "MULTI_GROUP_REVIEW_PROMPT_EN", title: "知识组二次复核（可选）", stage: "group_review", editable: false, value: MULTI_GROUP_REVIEW_PROMPT_EN },
+];
+
+module.exports = {
+  PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN,
+  PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN,
+  MULTI_GROUP_INTEGRATION_PROMPT_EN,
+  MULTI_GROUP_REVIEW_PROMPT_EN,
+  MODE_WITHIN_DIRECTIVE_EN,
+  MODE_CROSS_DIRECTIVE_EN,
+  EVIDENCE_GROUNDING_EN,
+  RELATION_TYPE_GUIDE_EN,
+  PROMPT_REGISTRY,
+  jsonBlock,
+  extractJson,
+  fillTemplate,
+};

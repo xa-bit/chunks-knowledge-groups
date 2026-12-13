@@ -1,0 +1,583 @@
+"use strict";
+
+/**
+ * chunks-knowledge-groups Web 服务（端口 3221，PORT 环境变量可覆盖）。
+ * 骨架沿用 chunks-q-factual/server/index.js：静态服务 + JSON API + 单任务异步 job
+ * （前端 1s 轮询 /api/job-status；/api/stop 通过 AbortController 立即中断进行中请求）。
+ *
+ * Web 与 CLI 调用同一套核心 pipeline（server/pipeline.js runKnowledgeGroups）。
+ */
+
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const { spawn } = require("child_process");
+
+const { MODEL_PROVIDERS, loadState, saveState, sanitizeSettings } = require("./state");
+const { scanRoot, scanFiles, isKnowledgeFile, knowledgeStem, findChunksForKnowledge, outputPaths } = require("./scanner");
+const { previewPopulation, runKnowledgeGroups, defaultRunName } = require("./pipeline");
+const { listPromptLibrary } = require("./promptlibrary");
+const { buildPromptPreview, writePreviewFile } = require("./promptpreview");
+const { applyManualReview, reviewSummary } = require("./reviewops");
+const { chatCompletion, testModel, listModels, preflightModel } = require("./llm");
+const { clip, nowIso } = require("./util");
+
+const PORT = Number(process.env.PORT) || 3221;
+const WEB_DIR = path.join(__dirname, "..", "web");
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".md": "text/markdown; charset=utf-8", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon" };
+
+// ---------------------------------------------------------------------------
+// 单任务 job 管理（不持久化；新任务替换 current）
+// ---------------------------------------------------------------------------
+
+let current = null;
+let busy = false;
+
+function newJob() {
+  return {
+    jobId: `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    logs: [],
+    lastLog: "",
+    done: false,
+    stopped: false,
+    result: null,
+    error: null,
+    progress: { stage: "queued" },
+    startedAt: Date.now(),
+    abort: new AbortController(),
+  };
+}
+
+function jobLog(job, line) {
+  const text = clip(String(line), 500);
+  job.logs.push(text);
+  job.lastLog = text;
+  console.log(text);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > 16 * 1024 * 1024) {
+        reject(new Error("请求体超过 16MB 限制"));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
+    req.on("end", () => {
+      try {
+        resolve(body ? JSON.parse(body) : {});
+      } catch (e) {
+        reject(new Error(`请求体不是合法 JSON：${e.message}`));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  const text = JSON.stringify(data);
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(text) });
+  res.end(text);
+}
+
+function ok(res, data) {
+  sendJson(res, 200, { ok: true, ...data });
+}
+
+function fail(res, status, error) {
+  sendJson(res, status, { ok: false, error: String(error && error.message || error) });
+}
+
+// ---------------------------------------------------------------------------
+// 输入解析：files 数组补全 chunksPath
+// ---------------------------------------------------------------------------
+
+function normalizeInputs(files) {
+  const arr = Array.isArray(files) ? files : [];
+  const out = [];
+  for (const f of arr) {
+    const inputPath = String(f && f.inputPath || "").trim();
+    if (!inputPath || !isKnowledgeFile(inputPath)) continue;
+    const stem = String(f && f.stem || "") || knowledgeStem(inputPath);
+    const chunksPath = f && f.chunksPath !== undefined ? String(f.chunksPath || "") : findChunksForKnowledge(inputPath);
+    out.push({ inputPath, stem, chunksPath: chunksPath && fs.existsSync(chunksPath) ? chunksPath : "" });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 运行知识关系发现（异步 job）
+// ---------------------------------------------------------------------------
+
+function startProcess(body, res) {
+  if (busy) return fail(res, 409, "已有任务在运行（先停止或等待完成）");
+  const mode = body.mode === "cross-document" ? "cross-document" : "within-document";
+  const inputs = normalizeInputs(body.files);
+  if (!inputs.length) return fail(res, 400, "请提供 -knowledge.jsonl 输入（-q-knowledge.jsonl 等其他文件不能作为输入）");
+  if (mode === "within-document" && inputs.length !== 1) return fail(res, 400, "教材内模式每次只接受一份 -knowledge.jsonl");
+  if (mode === "cross-document" && inputs.length < 2) return fail(res, 400, "教材间模式至少需要两份 -knowledge.jsonl");
+
+  const saved = loadState();
+  const settings = sanitizeSettings({ ...saved.settings, ...(body.settings || {}) });
+  if (body.settings && Object.keys(body.settings).length) {
+    // 与旧项目一致：开始前把前端当前设置持久化，避免防抖窗口内用旧配置启动
+    try {
+      saveState({ settings });
+    } catch { /* 保存失败不阻塞 */ }
+  }
+
+  const runName = String(body.runName || "").trim() || defaultRunName(inputs, mode);
+  const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-kg`);
+  const manifestExists = (() => {
+    try {
+      return fs.existsSync(outputPaths(outDir, runName).manifest);
+    } catch {
+      return false;
+    }
+  })();
+  const force = body.force === true;
+
+  const job = newJob();
+  current = job;
+  busy = true;
+  const { signal } = job.abort;
+
+  ok(res, { jobId: job.jobId, outDir, runName, resume: manifestExists && !force });
+
+  (async () => {
+    try {
+      if (manifestExists && !force) {
+        jobLog(job, `检测到已有运行产物，按断点续跑继续（force=true 可完全重跑覆盖）：${outDir}`);
+      }
+      jobLog(job, `预检模型 ${settings.models.primary.modelId || settings.models.primary.endpoint} …`);
+      const pre = await preflightModel(settings.models.primary, { timeoutMs: 30000, signal });
+      if (!pre.ok) jobLog(job, `⚠ 模型预检未通过（继续尝试运行）：${clip(pre.detail, 160)}`);
+      else jobLog(job, `模型预检通过：${clip(pre.detail, 80)}`);
+
+      const result = await runKnowledgeGroups({
+        inputs,
+        mode,
+        outDir,
+        runName,
+        settings,
+        force,
+        signal,
+        log: (line) => jobLog(job, line),
+        onProgress: (progress) => {
+          job.progress = { ...(job.progress || {}), ...progress };
+        },
+      });
+      job.result = result;
+      jobLog(job, `✓ 完成：有效关系 ${result.counts.accepted}，假设 ${result.counts.hypothesis}，组 ${result.counts.groupsAccepted}（停止原因 ${result.stopReason}）`);
+      job.done = true;
+    } catch (e) {
+      job.error = e.message;
+      job.done = true;
+      jobLog(job, `✗ 失败：${clip(e.message, 300)}`);
+    } finally {
+      busy = false;
+    }
+  })();
+}
+
+// ---------------------------------------------------------------------------
+// 浏览一个运行的结果（读 jsonl/meta/statistics）
+// ---------------------------------------------------------------------------
+
+/**
+ * 解析实际产物目录：用户常直接选教材目录，产物在其下的 <stem>-kg/ 子目录里。
+ * 目录本身无产物时——唯一含产物的 *-kg 子目录 → 自动进入；多个 → 返回候选列表让用户选。
+ */
+function resolveRunDir(dir) {
+  const hasOutput = (d) => {
+    const name = path.basename(d).replace(/-kg$/i, "");
+    const p = outputPaths(d, name);
+    return fs.existsSync(p.relations) || fs.existsSync(p.meta) || fs.existsSync(p.partsDir);
+  };
+  if (hasOutput(dir)) return { dir };
+  let subs = [];
+  try {
+    subs = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /-kg$/i.test(e.name))
+      .map((e) => path.join(dir, e.name))
+      .filter(hasOutput);
+  } catch {
+    /* 不是目录或不可读：按无产物处理 */
+  }
+  if (subs.length === 1) return { dir: subs[0] };
+  if (subs.length > 1) return { candidates: subs.map((s) => path.basename(s)) };
+  return { dir };
+}
+
+function browseRun(body, res) {
+  let outDir = String(body.outDir || "").trim();
+  if (!outDir) return fail(res, 400, "缺少 outDir");
+  const resolved = resolveRunDir(outDir);
+  if (resolved.candidates) {
+    return fail(res, 400, `该目录下有 ${resolved.candidates.length} 个运行产物目录（${resolved.candidates.join("、")}），请直接选择其中一个`);
+  }
+  outDir = resolved.dir;
+  const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/-kg$/i, "");
+  const paths = outputPaths(outDir, runName);
+  const readJsonl = (file) => {
+    const rows = [];
+    try {
+      for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+        const s = line.trim();
+        if (!s) continue;
+        try {
+          rows.push(JSON.parse(s));
+        } catch { /* 坏行跳过 */ }
+      }
+    } catch { /* 不存在 */ }
+    return rows;
+  };
+  const readJson = (file) => {
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+  };
+  const meta = readJson(paths.meta);
+  if (!meta && !fs.existsSync(paths.relations)) return fail(res, 404, `该目录没有运行产物：${outDir}`);
+  // 运行中浏览：parts 里的批次也可读
+  const partsBatches = [];
+  try {
+    for (const f of fs.readdirSync(paths.partsDir).filter((f) => /^batch-\d+\.json$/.test(f)).sort()) {
+      const data = JSON.parse(fs.readFileSync(path.join(paths.partsDir, f), "utf8"));
+      partsBatches.push({ file: f, kind: data.kind, count: (data.verdicts || data.records || []).length, at: data.at });
+    }
+  } catch { /* 无 parts */ }
+  ok(res, {
+    outDir,
+    runName,
+    meta,
+    statistics: readJson(paths.statistics),
+    relations: readJsonl(paths.relations),
+    groups: readJsonl(paths.groups),
+    candidatesCount: readJsonl(paths.candidates).length,
+    review: reviewSummary(outDir, runName),
+    partsBatches,
+    files: {
+      audit: fs.existsSync(paths.audit),
+      review: fs.existsSync(paths.review),
+      candidates: fs.existsSync(paths.candidates),
+      preview: fs.existsSync(path.join(outDir, "prompts-preview.md")),
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 服务端目录浏览（前端选择弹窗）
+// ---------------------------------------------------------------------------
+
+function listDir(body, res) {
+  let dir = String(body.dir || "").trim();
+  const mode = body.mode === "file" ? "file" : "dir";
+  const wanted = dir;
+  if (!dir) dir = process.env.HOME || path.join(__dirname, "..", ".."); // 空起始目录 → 主目录（原实现返回空列表，弹窗空白）
+  while (dir) {
+    try {
+      const names = fs.readdirSync(dir, { withFileTypes: true });
+      const dirs = names.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name).sort((a, b) => a.localeCompare(b)).slice(0, 60);
+      const knowledgeFiles = names.filter((e) => e.isFile() && isKnowledgeFile(e.name)).map((e) => e.name).sort().slice(0, 60);
+      const parent = path.dirname(dir) === dir ? "" : path.dirname(dir);
+      return ok(res, { dir, parent, dirs, knowledgeFiles, fallback: wanted !== dir });
+    } catch {
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent; // 无效路径向上回退
+    }
+  }
+  ok(res, { dir: "", parent: "", dirs: [], knowledgeFiles: [], fallback: true });
+}
+
+// ---------------------------------------------------------------------------
+// 模型设置迁移：检测同级项目的 state.json，按槽位映射导入 models
+// （本项目槽位 = primary/judge；来源项目可能是 md-chunks-factual / chunks-q-factual /
+//   q-a-factual / md-q 等，models 键名类似但 maxTokens/temperature 各异，逐字段拷贝）
+// ---------------------------------------------------------------------------
+
+const MODEL_IMPORT_FIELDS = ["name", "provider", "endpoint", "apiKey", "modelId", "modelName", "temperature", "maxTokens"];
+
+function findModelSources() {
+  const parent = path.join(__dirname, "..", "..");
+  const self = path.resolve(path.join(__dirname, ".."));
+  const out = [];
+  let names;
+  try {
+    names = fs.readdirSync(parent, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const ent of names) {
+    if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+    const projectDir = path.join(parent, ent.name);
+    if (path.resolve(projectDir) === self) continue; // 跳过本项目自身
+    for (const rel of ["server/state.json", "state.json"]) {
+      const statePath = path.join(projectDir, rel);
+      let parsed;
+      try {
+        if (!fs.statSync(statePath).isFile()) continue;
+        parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      } catch {
+        continue; // 无 state.json 或坏 JSON：跳过该项目
+      }
+      const s = parsed && parsed.settings ? parsed.settings : parsed;
+      const models = s && typeof s === "object" ? s.models : null;
+      const summary = {};
+      for (const [k, m] of Object.entries(models && typeof models === "object" ? models : {})) {
+        if (!m || typeof m !== "object") continue;
+        summary[k] = {
+          name: String(m.name || ""),
+          provider: String(m.provider || ""),
+          endpoint: String(m.endpoint || ""),
+          modelId: String(m.modelId || m.modelName || ""),
+          temperature: m.temperature,
+          maxTokens: m.maxTokens,
+          hasApiKey: !!m.apiKey, // Key 只回传有无，不回传内容；导入时服务端本地读取
+        };
+      }
+      if (Object.keys(summary).length) out.push({ project: ent.name, statePath, models: summary });
+      break;
+    }
+  }
+  out.sort((a, b) => a.project.localeCompare(b.project));
+  return out;
+}
+
+function importModels(body) {
+  const statePath = String(body.statePath || "").trim();
+  const mapping = body.mapping && typeof body.mapping === "object" ? body.mapping : {};
+  if (!statePath || path.basename(statePath) !== "state.json") throw new Error("statePath 必须指向某个项目的 state.json");
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  } catch (e) {
+    throw new Error(`读取来源 state.json 失败：${e.message}`);
+  }
+  const srcSettings = parsed && parsed.settings ? parsed.settings : parsed;
+  const srcModels = srcSettings && typeof srcSettings === "object" ? srcSettings.models : null;
+  if (!srcModels || typeof srcModels !== "object") throw new Error("来源 state.json 中没有 models 配置");
+  const saved = loadState();
+  const imported = {};
+  for (const [localKey, srcKeyRaw] of Object.entries(mapping)) {
+    const srcKey = String(srcKeyRaw || "").trim();
+    const localModel = saved.settings.models && saved.settings.models[localKey];
+    const srcModel = srcModels[srcKey];
+    if (!localModel || !srcModel || typeof srcModel !== "object") continue;
+    for (const f of MODEL_IMPORT_FIELDS) {
+      if (srcModel[f] !== undefined && srcModel[f] !== null && srcModel[f] !== "") localModel[f] = srcModel[f];
+    }
+    imported[localKey] = srcKey;
+  }
+  if (!Object.keys(imported).length) throw new Error("没有可导入的模型槽位（mapping 与来源 models 的键不匹配）");
+  saveState({ settings: saved.settings });
+  return { settings: saved.settings, imported };
+}
+
+// ---------------------------------------------------------------------------
+// 路由
+// ---------------------------------------------------------------------------
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const pathname = url.pathname;
+
+  if (!pathname.startsWith("/api/")) {
+    return serveStatic(pathname, res);
+  }
+
+  let body = {};
+  if (req.method === "POST") {
+    try {
+      body = await readBody(req);
+    } catch (e) {
+      return fail(res, 400, e);
+    }
+  }
+
+  try {
+    switch (pathname) {
+      case "/api/info":
+        return ok(res, { providers: MODEL_PROVIDERS, port: PORT, defaults: { modes: ["within-document", "cross-document"], decisions: ["explicit", "derived", "hypothesis", "rejected"] } });
+
+      case "/api/about":
+        return ok(res, { flow: flowDescription(), port: PORT });
+
+      case "/api/settings":
+        if (req.method === "GET") return ok(res, { settings: loadState().settings });
+        saveState({ settings: sanitizeSettings({ ...loadState().settings, ...(body.settings || {}) }) });
+        return ok(res, { settings: loadState().settings });
+
+      case "/api/scan": {
+        const entries = body.mode === "files" ? scanFiles(String(body.files || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean), body.outputDir) : scanRoot(String(body.root || "").trim());
+        return ok(res, { entries, total: entries.length });
+      }
+
+      case "/api/preview-population": {
+        const mode = body.mode === "cross-document" ? "cross-document" : "within-document";
+        const inputs = normalizeInputs(body.files);
+        if (!inputs.length) return fail(res, 400, "请先选择 -knowledge.jsonl 输入");
+        const saved = loadState();
+        const preview = previewPopulation({ inputs, mode, settings: sanitizeSettings({ ...saved.settings, ...(body.settings || {}) }) });
+        if (preview.error) return fail(res, 400, preview.error);
+        return ok(res, { preview });
+      }
+
+      case "/api/process":
+        if (body.async === false) {
+          // 同步模式（CLI 调试用）：直接运行并等待
+          const mode = body.mode === "cross-document" ? "cross-document" : "within-document";
+          const inputs = normalizeInputs(body.files);
+          const saved = loadState();
+          const settings = sanitizeSettings({ ...saved.settings, ...(body.settings || {}) });
+          const runName = String(body.runName || "").trim() || defaultRunName(inputs, mode);
+          const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-kg`);
+          const result = await runKnowledgeGroups({ inputs, mode, outDir, runName, settings, force: body.force === true, log: (l) => console.log(l) });
+          return ok(res, { result });
+        }
+        return startProcess(body, res);
+
+      case "/api/job-status": {
+        const job = current && current.jobId === body.jobId ? current : null;
+        if (!job) return fail(res, 404, "job 不存在或已被新任务替换");
+        const since = Number(body.logSince) || 0;
+        return ok(res, {
+          done: job.done,
+          stopped: job.stopped,
+          logs: job.logs.slice(since),
+          logTotal: job.logs.length,
+          lastLog: job.lastLog,
+          progress: job.progress,
+          result: job.result,
+          error: job.error,
+          elapsedSec: Math.round((Date.now() - job.startedAt) / 1000),
+        });
+      }
+
+      case "/api/stop": {
+        const job = current;
+        if (!job) return fail(res, 404, "没有运行中的任务");
+        job.stopped = true;
+        job.abort.abort();
+        return ok(res, { stopping: true });
+      }
+
+      case "/api/status":
+        return ok(res, { busy, jobId: current && current.jobId, done: current && current.done, lastLog: current && current.lastLog, elapsedSec: current ? Math.round((Date.now() - current.startedAt) / 1000) : 0 });
+
+      case "/api/test-model":
+        return ok(res, await testModel(body.model || {}));
+
+      case "/api/import-models/sources":
+        return ok(res, { projects: findModelSources() });
+
+      case "/api/import-models":
+        return ok(res, importModels(body));
+
+      case "/api/list-models":
+        return ok(res, await listModels(body.model || {}));
+
+      case "/api/preflight":
+        return ok(res, await preflightModel(body.model || {}, { timeoutMs: 30000 }));
+
+      case "/api/list-dir":
+        return listDir(body, res);
+
+      case "/api/prompts":
+        return ok(res, { prompts: listPromptLibrary(loadState().settings) });
+
+      case "/api/prompt-preview": {
+        const mode = body.mode === "cross-document" ? "cross-document" : "within-document";
+        const inputs = normalizeInputs(body.files);
+        if (!inputs.length) return fail(res, 400, "请先选择 -knowledge.jsonl 输入");
+        const saved = loadState();
+        const settings = sanitizeSettings({ ...saved.settings, ...(body.settings || {}) });
+        const preview = buildPromptPreview({ inputs, mode, settings });
+        if (preview.error) return fail(res, 400, preview.error);
+        const outDir = String(body.outDir || "").trim();
+        const file = outDir ? writePreviewFile(outDir, preview.markdown) : "";
+        return ok(res, { markdown: preview.markdown, file });
+      }
+
+      case "/api/browse":
+        return browseRun(body, res);
+
+      case "/api/review": {
+        const outDir = String(body.outDir || "").trim();
+        const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/-kg$/i, "");
+        const result = applyManualReview({ outDir, runName, kind: body.kind, id: body.id, action: body.action, note: body.note });
+        if (!result.ok) return fail(res, 400, result.error);
+        return ok(res, { review: reviewSummary(outDir, runName) });
+      }
+
+      case "/api/open-dir": {
+        const dir = String(body.dir || "").trim();
+        if (!dir) return fail(res, 400, "缺少 dir");
+        const bin = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+        const args = process.platform === "win32" ? ["/c", "start", "", dir] : [dir];
+        spawn(bin, args, { detached: true, stdio: "ignore" }).unref();
+        return ok(res, { opened: dir });
+      }
+
+      default:
+        return fail(res, 404, `未知 API：${pathname}`);
+    }
+  } catch (e) {
+    return fail(res, 500, e);
+  }
+});
+
+function flowDescription() {
+  return [
+    "读取上游 md-chunks-factual 的 -knowledge.jsonl（知识点 + 显式关系；质量把关在上游）",
+    "知识点标准化与确定性去重（仅同文档 proposition 重复）",
+    "候选总体：教材内单一配对池 C(N,2)（不按 chunk/章节分层）；教材间每教材组合一层",
+    "统计抽样（uniform_random / anchor_guided / diversity 三通道混合 + 配额 + 动态调整）",
+    "LLM 成对关系验证（explicit / derived / hypothesis / rejected，批间错误隔离，候选级缓存）",
+    "每条候选逐对记录 chunk 来源（chunkId/chunkIndex）与是否跨 chunk / 跨章",
+    "验证关系图（hypothesis 边独立保存）→ 组候选发现（路径/汇聚/发散/反馈，3-5 节点）",
+    "LLM 组整合验证（+可选 judge 复核）",
+    "产物落盘：relations/groups/candidates.jsonl + statistics + audit.md + review.md",
+  ];
+}
+
+function serveStatic(pathname, res) {
+  let file = pathname === "/" ? "/index.html" : pathname;
+  const resolved = path.normalize(path.join(WEB_DIR, file));
+  if (!resolved.startsWith(WEB_DIR)) {
+    res.writeHead(403);
+    return res.end("Forbidden");
+  }
+  fs.readFile(resolved, (err, data) => {
+    if (err) {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      return res.end("Not Found");
+    }
+    res.writeHead(200, { "content-type": MIME[path.extname(resolved)] || "application/octet-stream" });
+    res.end(data);
+  });
+}
+
+server.on("error", (e) => {
+  if (e.code === "EADDRINUSE") {
+    console.error(`✗ 端口 ${PORT} 已被占用，可通过 PORT=xxxx npm start 更换端口。`);
+    process.exit(1);
+  }
+  throw e;
+});
+
+server.listen(PORT, () => {
+  console.log(`chunks-knowledge-groups 已启动：http://localhost:${PORT}`);
+  console.log(`状态文件：${path.join(__dirname, "state.json")}（含模型 API Key，勿提交）`);
+});
+
+module.exports = { server, PORT, nowIso };

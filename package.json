@@ -1,0 +1,12 @@
+{
+  "name": "chunks-knowledge-groups",
+  "version": "1.0.0",
+  "description": "科学知识点关系与知识组发现（chunks-q-factual 的关系发现专版）：读取 md-chunks-factual 的 -knowledge.jsonl，用统计分层混合抽样发现知识点之间的科学关系（教材内/教材间），LLM 验证后组织成知识组；产物为 relations/groups/candidates JSONL + 统计 + 审计报告；端口 3221",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node scripts/selftest.js",
+    "e2e": "node scripts/e2e-mock-llm.js"
+  },
+  "license": "MIT"
+}
