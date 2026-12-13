@@ -155,15 +155,54 @@ function buildAuditMarkdown(overall, statistics) {
     L.push(`- 度数：A 侧 ${c.degrees.a.chunksUsed} 个 chunk 用满 ${c.degrees.a.totalPairs} 次（max ${c.degrees.a.max}/${c.degrees.a.cap}）· B 侧 ${c.degrees.b.chunksUsed} 个 / ${c.degrees.b.totalPairs} 次（max ${c.degrees.b.max}/${c.degrees.b.cap}）`);
     L.push(`- 停止原因：**${c.stopReason}**`);
     const combo = overall.results.find((x) => x.label === c.bookPair);
-    if (combo && combo.retained.length) {
+    if (combo) {
+      const mdReason = (s) => String(s || "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
+      // ---- 保留组（进入阶段 B）----
       L.push("");
-      L.push("| 保留对 | 相似度 | 判定依据 | 理由 |");
-      L.push("|---|---|---|---|");
-      for (const r of combo.retained.slice(0, 200)) {
-        const f = r._final || {};
-        L.push(`| ${r.a.chunkId} ⇄ ${r.b.chunkId} | ${r.sim} | ${(f.connectionBasis || []).join("+") || "-"} | ${String(f.reason || "").replace(/\|/g, "\\|").slice(0, 120)} |`);
+      L.push(`### ✅ 保留的 chunk 对（${combo.retained.length} 对，阶段 B 输入）`);
+      L.push("");
+      if (combo.retained.length) {
+        L.push("| chunk 对 | 相似度 | 判定依据 | 理由 |");
+        L.push("|---|---|---|---|");
+        for (const r of combo.retained.slice(0, 200)) {
+          const f = r._final || {};
+          L.push(`| ${r.a.chunkId} ⇄ ${r.b.chunkId} | ${r.sim} | ${(f.connectionBasis || []).join("+") || "-"} | ${mdReason(f.reason)} |`);
+        }
+        if (combo.retained.length > 200) L.push(`| …共 ${combo.retained.length} 对（仅列前 200，全量见 retained-pairs.jsonl） | | | |`);
+      } else {
+        L.push("（本组合无保留对）");
       }
-      if (combo.retained.length > 200) L.push(`| …共 ${combo.retained.length} 对（仅列前 200，全量见 chunk-pairs.jsonl / retained-pairs.jsonl） | | | |`);
+      // ---- 拒绝组（与保留组分列；按相似度降序，便于审查高相似却被拒的对）----
+      const judged = combo.records.filter((r) => r._final && (r._final.status === "llm_rejected" || r._final.status === "llm_uncertain"));
+      const rejected = judged.filter((r) => r._final.status === "llm_rejected").sort((x, y) => (y.sim || 0) - (x.sim || 0));
+      const uncertain = judged.filter((r) => r._final.status === "llm_uncertain").sort((x, y) => (y.sim || 0) - (x.sim || 0));
+      L.push("");
+      L.push(`### ❌ 被拒绝的 chunk 对（reject ${rejected.length} 对；仅列相似度最高的前 150，全量见 chunk-pairs.jsonl）`);
+      L.push("");
+      if (rejected.length) {
+        L.push("| chunk 对 | 相似度 | 理由 |");
+        L.push("|---|---|---|");
+        for (const r of rejected.slice(0, 150)) {
+          L.push(`| ${r.a.chunkId} ⇄ ${r.b.chunkId} | ${r.sim} | ${mdReason(r._final.reason)} |`);
+        }
+        if (rejected.length > 150) L.push(`| …共 ${rejected.length} 对（仅列前 150） | | |`);
+      } else {
+        L.push("（无）");
+      }
+      // ---- uncertain（待人工复核）----
+      L.push("");
+      L.push(`### ⚠️ 待人工复核（uncertain ${uncertain.length} 对，概括信息不足以判定）`);
+      L.push("");
+      if (uncertain.length) {
+        L.push("| chunk 对 | 相似度 | 理由 |");
+        L.push("|---|---|---|");
+        for (const r of uncertain.slice(0, 100)) {
+          L.push(`| ${r.a.chunkId} ⇄ ${r.b.chunkId} | ${r.sim} | ${mdReason(r._final.reason)} |`);
+        }
+        if (uncertain.length > 100) L.push(`| …共 ${uncertain.length} 对（仅列前 100） | | |`);
+      } else {
+        L.push("（无）");
+      }
     }
     L.push("");
   }
