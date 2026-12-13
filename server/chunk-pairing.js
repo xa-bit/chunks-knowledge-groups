@@ -24,6 +24,7 @@
 const fs = require("fs");
 const path = require("path");
 const { createHash } = require("crypto");
+const { storePool } = require("./cachestore");
 const { loadChunkInputs } = require("./chunk-input");
 const { mulberry32, seedFromString, shortHash, batchesOf } = require("./kgutil");
 const { normText } = require("./kgutil");
@@ -146,10 +147,15 @@ function decisionCacheKey(chunkA, chunkB, promptTemplate, model) {
     .digest("hex");
 }
 
+// 判定缓存：合并为 <cacheDir>/verdicts.jsonl（统一目录约定，不再产生 cp-<key>.json 单文件；
+// 旧单文件只读兼容，新写入一律进合并文件）
+const decisionCacheStores = storePool();
+
 function loadDecisionCache(cacheDir, key) {
   if (!key) return null; // 双保险：无内容键不读缓存（防跨内容误命中）
   try {
-    return JSON.parse(fs.readFileSync(path.join(cacheDir, `cp-${key}.json`), "utf8"));
+    const rec = decisionCacheStores(cacheDir, "verdicts.jsonl", "cacheKey").get(key);
+    return rec && rec.verdict ? rec.verdict : null;
   } catch {
     return null;
   }
@@ -158,8 +164,7 @@ function loadDecisionCache(cacheDir, key) {
 function saveDecisionCache(cacheDir, key, verdict) {
   if (!key) return; // 双保险：无内容键不写缓存
   try {
-    fs.mkdirSync(cacheDir, { recursive: true });
-    fs.writeFileSync(path.join(cacheDir, `cp-${key}.json`), JSON.stringify(verdict), "utf8");
+    decisionCacheStores(cacheDir, "verdicts.jsonl", "cacheKey").put({ cacheKey: key, verdict });
   } catch { /* 缓存写失败不影响主流程 */ }
 }
 

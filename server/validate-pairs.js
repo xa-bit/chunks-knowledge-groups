@@ -19,6 +19,7 @@ const { extractJson, jsonBlock, fillTemplate, PAIRWISE_RELATIONSHIP_VALIDATION_P
 const { batchesOf, pairKeyOf, relationIdOf, filterEvidence, shortHash } = require("./kgutil");
 const { clip, sleep, nowIso } = require("./util");
 const { PAIR_DECISIONS, PAIR_RELATION_TYPES, DIRECTIONS, BRIDGE_EVIDENCE_TYPES, LEVELS } = require("./enums");
+const { createJsonlStore, storePool } = require("./cachestore");
 
 const STRATEGY_VERSION = "kg-strategy-v1";
 const CACHE_VERSION = "kg-cache-v1";
@@ -52,10 +53,14 @@ function pairCacheKey({ candidate, nodeA, nodeB, mode, promptTemplate, model, ch
     .digest("hex");
 }
 
+// 候选级 verdict 缓存：合并为 <cacheDir>/pair-cache.jsonl（统一目录约定，不再产生 pair-<key>.json 单文件）
+const pairCacheStore = storePool();
+
 /** 读取候选级缓存 verdict；不存在/损坏返回 null */
 function loadPairCache(cacheDir, key) {
   try {
-    return JSON.parse(fs.readFileSync(path.join(cacheDir, `pair-${key}.json`), "utf8"));
+    const rec = pairCacheStore(cacheDir, "pair-cache.jsonl", "cacheKey").get(key);
+    return rec && rec.verdict ? rec.verdict : null;
   } catch {
     return null;
   }
@@ -63,8 +68,7 @@ function loadPairCache(cacheDir, key) {
 
 function savePairCache(cacheDir, key, verdict) {
   try {
-    fs.mkdirSync(cacheDir, { recursive: true });
-    fs.writeFileSync(path.join(cacheDir, `pair-${key}.json`), JSON.stringify(verdict, null, 1), "utf8");
+    pairCacheStore(cacheDir, "pair-cache.jsonl", "cacheKey").put({ cacheKey: key, verdict });
   } catch {
     /* 缓存写失败不影响主流程 */
   }

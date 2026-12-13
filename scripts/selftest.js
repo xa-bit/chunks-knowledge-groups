@@ -672,8 +672,8 @@ function testOutputsAndRegression() {
 
 function testRealSamples() {
   const realFiles = [
-    "/Users/xsc/d/try/MarineCarbonBGC/Middleburg2019_book_marineCarbonBGC-knowledge.jsonl",
-    "/Users/xsc/d/try/Coastal Dynamics/bosboomAndStive_coastalDynamics-processed-knowledge.jsonl",
+    "/Users/xsc/d/try/Coastal Dynamics/md-chunks-factual/Coastal Dynamics-processed-knowledge.jsonl",
+    "/Users/xsc/d/try/Marine Carbon/md-chunks-factual/Marine Carbon-knowledge.jsonl",
   ].filter((f) => fs.existsSync(f));
   if (!realFiles.length) {
     console.log("⑦ 真实样例（本地无 -knowledge.jsonl，跳过）");
@@ -771,6 +771,7 @@ try {
   testValidators();
   testGraphGroups();
   testOutputsAndRegression();
+  testMergedCaches();
   testChunkPairing();
   testRealSamples();
 } catch (e) {
@@ -786,3 +787,23 @@ if (failures.length) {
   process.exit(1);
 }
 process.exit(0);
+
+// ⑧ 合并缓存（统一目录约定）：JSONL 合并存储 + 批次合并落盘
+function testMergedCaches() {
+  console.log("⑧ 合并缓存（cachestore / batches.jsonl / verdicts.jsonl）");
+  const { createJsonlStore, readJsonlRecords } = require("../server/cachestore");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kg-cache-selftest-"));
+  const store = createJsonlStore(path.join(dir, "pair-cache.jsonl"), "cacheKey");
+  store.put({ cacheKey: "k1", verdict: { pairKey: "p1", decision: "explicit" } });
+  store.put({ cacheKey: "k2", verdict: { pairKey: "p2", decision: "rejected" } });
+  store.put({ cacheKey: "k1", verdict: { pairKey: "p1", decision: "hypothesis" } }); // 覆盖同键
+  check("合并缓存：put/get 覆盖同键", store.get("k1").verdict.decision === "hypothesis" && store.get("k2").verdict.decision === "rejected" && store.get("kx") === null);
+  // 坏行容忍：手工插一行坏数据后仍可读回全部合法行
+  fs.appendFileSync(path.join(dir, "pair-cache.jsonl"), "{broken json\n", "utf8");
+  const recs = readJsonlRecords(path.join(dir, "pair-cache.jsonl"));
+  check("合并缓存：坏行跳过，合法行全读回", recs.length === 2 && recs.every((r) => r.cacheKey));
+  // 批次合并落盘：batches.jsonl 逐行可读（kind/batchFile 字段）
+  fs.appendFileSync(path.join(dir, "batches.jsonl"), JSON.stringify({ kind: "pair_batch", batchFile: "batch-0001", verdicts: [1, 2], at: "t" }) + "\n", "utf8");
+  const batches = readJsonlRecords(path.join(dir, "batches.jsonl"));
+  check("合并落盘：batches.jsonl 追加行可读回", batches.length === 1 && batches[0].kind === "pair_batch" && batches[0].verdicts.length === 2);
+}

@@ -17,6 +17,8 @@ const { MODEL_PROVIDERS, loadState, saveState, sanitizeSettings } = require("./s
 const { scanRoot, scanFiles, isKnowledgeFile, knowledgeStem, isChunkKnowledgeFile, chunkKnowledgeStem, findChunksForKnowledge, outputPaths } = require("./scanner");
 const { previewPopulation, runKnowledgeGroups, defaultRunName } = require("./pipeline");
 const { runChunkPairing, defaultChunkPairingRunName } = require("./chunk-pairing");
+const { defaultKgOutDir } = require("./outdirs");
+const { readJsonlRecords } = require("./cachestore");
 const { writeChunkPairOutputs } = require("./chunk-pair-outputs");
 const { listPromptLibrary } = require("./promptlibrary");
 const { buildPromptPreview, writePreviewFile } = require("./promptpreview");
@@ -143,7 +145,9 @@ function startProcess(body, res) {
   }
 
   const runName = String(body.runName || "").trim() || (isStageA ? defaultChunkPairingRunName(inputs, mode) : defaultRunName(inputs, mode));
-  const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-${isStageA ? "chunk-pairing" : "knowledge-groups"}`);
+  // 统一目录约定：教材内 → <教材文件夹>/chunks-knowledge-groups/；教材间 → cross book/chunks-knowledge-groups/<A__B>/；
+  // pairing 过程量在其下 chunk-pairing/ 子文件夹
+  const outDir = String(body.outDir || "").trim() || defaultKgOutDir(inputs, mode, isStageA ? "chunk-pairing" : undefined);
   const manifestExists = (() => {
     try {
       return fs.existsSync(path.join(outDir, isStageA ? "manifest.json" : outputPaths(outDir, runName).manifest));
@@ -217,6 +221,15 @@ function startProcess(body, res) {
 // 浏览一个运行的结果（读 jsonl/meta/statistics）
 // ---------------------------------------------------------------------------
 
+/** 从产物目录的 meta.json 读取 runName（统一目录约定下文件夹名不再编码 runName） */
+function runNameFromMeta(dir) {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")).runName || "").trim() || "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * 解析实际产物目录：用户常直接选教材目录，产物在其下的 <stem>-knowledge-groups/（阶段 B）
  * 或 <stem>-chunk-pairing/（阶段 A）子目录里；旧命名 *-kg 同样兼容。
@@ -224,18 +237,39 @@ function startProcess(body, res) {
  */
 function resolveRunDir(dir) {
   const hasOutput = (d) => {
-    const name = path.basename(d).replace(/(-kg|-knowledge-groups)$/i, "");
+    const name = runNameFromMeta(d) || path.basename(d).replace(/(-kg|-knowledge-groups)$/i, "");
     const p = outputPaths(d, name);
     return fs.existsSync(p.relations) || fs.existsSync(p.meta) || fs.existsSync(p.partsDir);
   };
   if (hasOutput(dir)) return { dir };
+  // 统一目录约定下运行文件夹为固定项目名 chunks-knowledge-groups（教材内）或配对签名文件夹
+  // （教材间，位于 cross book/chunks-knowledge-groups/ 下）；旧命名 *-kg / *-knowledge-groups / *-chunk-pairing 同样兼容
+  const RUN_DIR_RE = /(-kg$|-knowledge-groups$|-chunk-pairing$|chunks-knowledge-groups$|chunk-pairing$)/i;
   let subs = [];
   try {
     subs = fs
       .readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && /(-kg|-knowledge-groups)$/i.test(e.name))
+      .filter((e) => e.isDirectory() && RUN_DIR_RE.test(e.name))
       .map((e) => path.join(dir, e.name))
       .filter(hasOutput);
+    if (!subs.length) {
+      // cross book 布局：项目文件夹 → 各配对子文件夹（其中阶段 B 产物在根部、阶段 A 在 chunk-pairing/ 下）
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!e.isDirectory()) continue;
+        const pairDir = path.join(dir, e.name);
+        let inner = [];
+        try {
+          inner = fs
+            .readdirSync(pairDir, { withFileTypes: true })
+            .filter((x) => x.isDirectory() && RUN_DIR_RE.test(x.name))
+            .map((x) => path.join(pairDir, x.name))
+            .filter(hasOutput);
+        } catch {
+          /* 不可读跳过 */
+        }
+        subs.push(...inner);
+      }
+    }
   } catch {
     /* 不是目录或不可读：按无产物处理 */
   }
@@ -252,7 +286,8 @@ function browseRun(body, res) {
     return fail(res, 400, `该目录下有 ${resolved.candidates.length} 个运行产物目录（${resolved.candidates.join("、")}），请直接选择其中一个`);
   }
   outDir = resolved.dir;
-  const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/(-kg|-knowledge-groups)$/i, "");
+  // runName 优先取 meta.json 记录（统一目录约定下文件夹名不再编码 runName），回退旧命名剥离
+  const runName = String(body.runName || "").trim() || runNameFromMeta(outDir) || path.basename(outDir).replace(/(-kg|-knowledge-groups)$/i, "");
   const paths = outputPaths(outDir, runName);
   const readJsonl = (file) => {
     const rows = [];
@@ -292,12 +327,17 @@ function browseRun(body, res) {
       files: { audit: fs.existsSync(paths.audit), retained: fs.existsSync(path.join(outDir, "retained-pairs.jsonl")) },
     });
   }
-  // 运行中浏览：parts 里的批次也可读
+  // 运行中浏览：parts 里的批次也可读（合并布局 batches.jsonl 优先，回退旧版 batch-NNNN.json）
   const partsBatches = [];
   try {
-    for (const f of fs.readdirSync(paths.partsDir).filter((f) => /^batch-\d+\.json$/.test(f)).sort()) {
-      const data = JSON.parse(fs.readFileSync(path.join(paths.partsDir, f), "utf8"));
-      partsBatches.push({ file: f, kind: data.kind, count: (data.verdicts || data.records || []).length, at: data.at });
+    const recs = readJsonlRecords(path.join(paths.partsDir, "batches.jsonl"));
+    if (recs.length) {
+      recs.forEach((data, i) => partsBatches.push({ file: data.batchFile || `#${i + 1}`, kind: data.kind, count: (data.verdicts || data.records || []).length, at: data.at }));
+    } else {
+      for (const f of fs.readdirSync(paths.partsDir).filter((f) => /^batch-\d+\.json$/.test(f)).sort()) {
+        const data = JSON.parse(fs.readFileSync(path.join(paths.partsDir, f), "utf8"));
+        partsBatches.push({ file: f, kind: data.kind, count: (data.verdicts || data.records || []).length, at: data.at });
+      }
     }
   } catch { /* 无 parts */ }
   ok(res, {
@@ -490,7 +530,7 @@ const server = http.createServer(async (req, res) => {
           const saved = loadState();
           const settings = sanitizeSettings({ ...saved.settings, ...(body.settings || {}) });
           const runName = String(body.runName || "").trim() || defaultRunName(inputs, mode);
-          const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-knowledge-groups`);
+          const outDir = String(body.outDir || "").trim() || defaultKgOutDir(inputs, mode);
           const result = await runKnowledgeGroups({ inputs, mode, outDir, runName, settings, force: body.force === true, log: (l) => console.log(l) });
           return ok(res, { result });
         }

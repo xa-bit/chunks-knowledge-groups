@@ -25,6 +25,7 @@ const { loadState, sanitizeSettings } = require("../server/state");
 const { runChunkPairing, defaultChunkPairingRunName } = require("../server/chunk-pairing");
 const { writeChunkPairOutputs } = require("../server/chunk-pair-outputs");
 const { isChunkKnowledgeFile, chunkKnowledgeStem } = require("../server/scanner");
+const { defaultKgOutDir } = require("../server/outdirs");
 
 function parseArgs(argv) {
   const args = { input: [] };
@@ -77,7 +78,8 @@ async function main() {
   if (args["max-low-checks"] !== undefined) cp.maxLowSimilarityChecks = Number(args["max-low-checks"]) || 0;
 
   const runName = String(args["run-name"] || "").trim() || defaultChunkPairingRunName(inputs, mode);
-  const outDir = String(args.out || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-chunk-pairing`);
+  // 统一目录约定：pairing 过程量保存在对应项目文件夹的 chunk-pairing/ 子文件夹下
+  const outDir = String(args.out || "").trim() || defaultKgOutDir(inputs, mode, "chunk-pairing");
 
   console.log(`运行名：${runName}`);
   console.log(`输出：${outDir}`);

@@ -14,10 +14,10 @@ chunks-q-factual (3218) / q-a-factual (3220)
 
 ## 两阶段流水线
 
-**阶段 A · chunk 整体概括配对**（`<stem>-chunk-knowledge.jsonl` 输入，产物 `<run-name>-chunk-pairing/`，中间结果）：
+**阶段 A · chunk 整体概括配对**（`<stem>-chunk-knowledge.jsonl` 输入，产物 `chunk-pairing/` 过程量文件夹，中间结果）：
 每 chunk 只用一段整体知识概括（holisticKnowledgePoint）。全组合相似度（embeddings 优先，未配置自动退回词法 jaccard）→ 阈值 τ 分高/低池 → 高池按相似度优先送 LLM 判定（retain / reject / uncertain，只输入两段概括）→ 保留组满配额或高池尽后低池随机无放回探索。动态配额：pairCap = ⌈ρ·min(Ca,Cb)⌉；单 chunk 出现上限 = ⌈γ·pairCap/本侧 chunk 数⌉，达到上限即时剪枝其剩余候选。判定与 embeddings 均按内容哈希缓存，重跑零成本。
 
-**阶段 B · 知识点配对**（`<stem>-knowledge.jsonl` 输入，产物 `<run-name>-knowledge-groups/`）：读取阶段 A 保留的 chunk 对内部知识点明细，节点级统计抽样 + LLM 成对关系验证 + 知识组发现（即下文全部机制）。
+**阶段 B · 知识点配对**（`<stem>-knowledge.jsonl` 输入，产物 `chunks-knowledge-groups/` 项目文件夹）：读取阶段 A 保留的 chunk 对内部知识点明细，节点级统计抽样 + LLM 成对关系验证 + 知识组发现（即下文全部机制）。
 
 ## 两种运行模式（两阶段通用）
 
@@ -92,7 +92,15 @@ Web 与 CLI 调用同一套核心 pipeline（`server/pipeline.js`）。
 4. 配置抽样参数（seed / 通道权重 / 目标数 / 预算）后「开始发现」；运行中显示候选抽样数、模型验证数、有效关系数（三者严格区分）、各层覆盖与 token 消耗；设置卡顶部的「简易流程速览」标注了每个参数负责的阶段与任务；
 5. 完成后「浏览」：按教材/章节/scope/判定/关系类型/通道/置信/审阅状态筛选关系与知识组，逐条人工审阅（接受 / 拒绝 / 待验证 / 备注）。
 
-## 输出文件（`<run-name>-knowledge-groups/`）
+## 输出文件（统一目录约定）
+
+默认输出目录（`--out` / `outDir` 未指定时，见 `server/outdirs.js`）：
+
+- **教材内**：`<教材文件夹>/chunks-knowledge-groups/`（输入位于 `md-chunks-factual/`、`md-clean/` 或旧版 `<stem>-chunks/` 内时，取其同级教材文件夹）；
+- **教材间**：`<公共父目录>/cross book/chunks-knowledge-groups/<教材A__教材B>/`；
+- **阶段 A 过程量**：以上项目文件夹下的 `chunk-pairing/` 子文件夹（旧版 `<run-name>-chunk-pairing/` 平铺布局仍可读取）。
+
+阶段 B 产物文件（`chunks-knowledge-groups/` 下）：
 
 | 文件 | 内容 |
 |---|---|
@@ -105,8 +113,8 @@ Web 与 CLI 调用同一套核心 pipeline（`server/pipeline.js`）。
 | `review.md` | 人工快速审阅（9 节：文献摘要/统计概览/教材内/教材间/显式/推导/假设/知识组/待复核） |
 | `meta.json` | 模型、prompt md5、抽样配置、策略版本 |
 | `review-state.json` | 人工审阅独立保存，重跑不覆盖 |
-| `cache/` | 候选级 LLM 缓存（重跑续跑不重复计费） |
-| `parts/` | 逐批落盘（中断恢复；成功后保留供运行中浏览） |
+| `cache/pair-cache.jsonl` / `cache/group-cache.jsonl` | 候选级/组级 LLM 缓存（合并 JSONL，按 `cacheKey` 索引；不再产生 `pair-<key>.json`/`group-<key>.json` 单文件；旧单文件只读兼容；重跑续跑不重复计费） |
+| `parts/batches.jsonl` | 逐批落盘（合并 JSONL，每行一个批次含 `batchFile`；不再产生 `batch-NNNN.json` 单文件；旧单文件只读兼容；中断恢复，成功后保留供运行中浏览） |
 
 ## 输入契约（md-chunks-factual）
 

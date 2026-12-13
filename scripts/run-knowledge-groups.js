@@ -24,6 +24,7 @@ const path = require("path");
 const { loadState, sanitizeSettings } = require("../server/state");
 const { runKnowledgeGroups, defaultRunName } = require("../server/pipeline");
 const { isKnowledgeFile, findChunksForKnowledge, knowledgeStem } = require("../server/scanner");
+const { defaultKgOutDir } = require("../server/outdirs");
 const { clip } = require("../server/util");
 
 function parseArgs(argv) {
@@ -84,8 +85,8 @@ async function main() {
 
   const inputs = inputPaths.map((p) => ({ inputPath: p, stem: knowledgeStem(p), chunksPath: findChunksForKnowledge(p) }));
   const runName = String(args["run-name"] || "").trim() || defaultRunName(inputs, mode);
-  const outRoot = String(args.out || "").trim() || path.dirname(inputs[0].inputPath);
-  const outDir = path.join(outRoot, `${runName}-kg`);
+  // 统一目录约定：教材内 → <教材文件夹>/chunks-knowledge-groups/；教材间 → <公共父目录>/cross book/chunks-knowledge-groups/<A__B>/
+  const outDir = String(args.out || "").trim() || defaultKgOutDir(inputs, mode);
 
   const saved = loadState();
   const settings = sanitizeSettings({ ...saved.settings });

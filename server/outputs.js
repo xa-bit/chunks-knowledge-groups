@@ -10,6 +10,7 @@
  */
 
 const fs = require("fs");
+const { readJsonlRecords } = require("./cachestore");
 const path = require("path");
 const { createHash } = require("crypto");
 const { outputPaths } = require("./scanner");
@@ -436,13 +437,19 @@ function loadPreviousRun(outDir) {
   let candidates = readJsonl(paths.candidates);
   if (!relations.length) {
     // 中断运行：从 parts 恢复 verdicts（candidates 从 candidates.jsonl 或 parts 皆可）
-    try {
-      const batchFiles = fs.readdirSync(paths.partsDir).filter((f) => /^batch-\d+\.json$/.test(f)).sort();
-      for (const f of batchFiles) {
-        const data = JSON.parse(fs.readFileSync(path.join(paths.partsDir, f), "utf8"));
-        if (data.kind === "pair_batch" && Array.isArray(data.verdicts)) relations.push(...data.verdicts);
-      }
-    } catch { /* 无 parts */ }
+    // 合并布局优先（batches.jsonl），回退旧版 batch-NNNN.json 单文件
+    for (const rec of readJsonlRecords(path.join(paths.partsDir, "batches.jsonl"))) {
+      if (rec && rec.kind === "pair_batch" && Array.isArray(rec.verdicts)) relations.push(...rec.verdicts);
+    }
+    if (!relations.length) {
+      try {
+        const batchFiles = fs.readdirSync(paths.partsDir).filter((f) => /^batch-\d+\.json$/.test(f)).sort();
+        for (const f of batchFiles) {
+          const data = JSON.parse(fs.readFileSync(path.join(paths.partsDir, f), "utf8"));
+          if (data.kind === "pair_batch" && Array.isArray(data.verdicts)) relations.push(...data.verdicts);
+        }
+      } catch { /* 无 parts */ }
+    }
   }
   // relations.jsonl 行带 proposition 字段，verdict 消费端只需要判定字段；保持行结构即可
   const reviewState = (() => {

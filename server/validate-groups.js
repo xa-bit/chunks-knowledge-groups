@@ -13,6 +13,7 @@
 const { createHash } = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { storePool } = require("./cachestore");
 const { chatCompletion } = require("./llm");
 const { extractJson, jsonBlock, fillTemplate, MULTI_GROUP_INTEGRATION_PROMPT_EN, MULTI_GROUP_REVIEW_PROMPT_EN } = require("./prompts");
 const { batchesOf, shortHash } = require("./kgutil");
@@ -43,9 +44,13 @@ function groupCacheKey({ cand, promptTemplate, model }) {
     .digest("hex");
 }
 
+// 组级缓存：合并为 <cacheDir>/group-cache.jsonl（统一目录约定，不再产生 group-<key>.json 单文件）
+const groupCacheStore = storePool();
+
 function loadGroupCache(cacheDir, key) {
   try {
-    return JSON.parse(fs.readFileSync(path.join(cacheDir, `group-${key}.json`), "utf8"));
+    const rec = groupCacheStore(cacheDir, "group-cache.jsonl", "cacheKey").get(key);
+    return rec && rec.record ? rec.record : null;
   } catch {
     return null;
   }
@@ -53,8 +58,7 @@ function loadGroupCache(cacheDir, key) {
 
 function saveGroupCache(cacheDir, key, record) {
   try {
-    fs.mkdirSync(cacheDir, { recursive: true });
-    fs.writeFileSync(path.join(cacheDir, `group-${key}.json`), JSON.stringify(record, null, 1), "utf8");
+    groupCacheStore(cacheDir, "group-cache.jsonl", "cacheKey").put({ cacheKey: key, record });
   } catch {
     /* 缓存写失败不影响主流程 */
   }

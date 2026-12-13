@@ -214,9 +214,9 @@ async function runKnowledgeGroups(p) {
           );
         }
         batchCounter++;
-        const batchFile = path.join(partsDir, `batch-${String(batchCounter).padStart(4, "0")}.json`);
+        // 合并落盘：追加写入 <partsDir>/batches.jsonl（统一目录约定，不再产生 batch-NNNN.json 单文件）
         try {
-          fs.writeFileSync(batchFile, JSON.stringify({ kind: "pair_batch", meta, verdicts: got, at: nowIso() }, null, 1), "utf8");
+          fs.appendFileSync(path.join(partsDir, "batches.jsonl"), JSON.stringify({ kind: "pair_batch", batchFile: `batch-${String(batchCounter).padStart(4, "0")}`, meta, verdicts: got, at: nowIso() }) + "\n", "utf8");
         } catch { /* 落盘失败不中断主流程 */ }
         onProgress(progressSnapshot("pair_validation"));
       },
@@ -296,10 +296,11 @@ async function runKnowledgeGroups(p) {
       signal,
       onBatch: (got, meta) => {
         batchCounter++;
+        // 合并落盘：追加写入 <partsDir>/batches.jsonl（统一目录约定）
         try {
-          fs.writeFileSync(
-            path.join(partsDir, `batch-${String(batchCounter).padStart(4, "0")}.json`),
-            JSON.stringify({ kind: "group_batch", meta, records: got, at: nowIso() }, null, 1),
+          fs.appendFileSync(
+            path.join(partsDir, "batches.jsonl"),
+            JSON.stringify({ kind: "group_batch", batchFile: `batch-${String(batchCounter).padStart(4, "0")}`, meta, records: got, at: nowIso() }) + "\n",
             "utf8"
           );
         } catch { /* 忽略 */ }
