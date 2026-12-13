@@ -30,7 +30,8 @@ const { batchesOf } = require("./kgutil");
 const MAX_SAMPLING_ROUNDS = 3;
 
 function defaultRunName(inputs, mode) {
-  const stems = inputs.map((i) => i.stem).filter(Boolean);
+  // 运行名去掉上游 md-clean 的 -processed 后缀（产物目录如 Coastal-Dynamics-kg 而非 Coastal-Dynamics-processed-kg）
+  const stems = inputs.map((i) => String(i.stem || "").replace(/-processed$/i, "")).filter(Boolean);
   if (stems.length === 1) return stems[0];
   const joined = stems.join("__").replace(/[^A-Za-z0-9._-]+/g, "-");
   return (joined || `kg-${mode}-${Date.now()}`).slice(0, 120);

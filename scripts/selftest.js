@@ -654,6 +654,7 @@ function testOutputsAndRegression() {
 
   // runName
   check("defaultRunName 单输入用 stem", defaultRunName([{ stem: "bookA" }], "within-document") === "bookA");
+  check("defaultRunName 去掉 -processed 后缀", defaultRunName([{ stem: "Coastal Dynamics-processed" }], "within-document") === "Coastal Dynamics" && defaultRunName([{ stem: "A-processed" }, { stem: "B-processed" }], "cross-document") === "A__B");
 
   // loadPreviousRun 空目录不抛错
   const prev = loadPreviousRun(path.join(dir, "nonexistent-kg"));
