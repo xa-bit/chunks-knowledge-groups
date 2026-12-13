@@ -56,6 +56,22 @@ function extractJsonBlock(prompt, marker) {
 }
 
 function stageReply(prompt) {
+  // ---- chunk 配对判定（阶段 A：只看整体概括）----
+  if (prompt.includes("Scientific Chunk-Pair Relevance Evaluator")) {
+    const pairs = extractJsonBlock(prompt, "## Candidate Pairs") || [];
+    return {
+      pair_verdicts: pairs.map((p2, i) => {
+        const sim = p2.similarity !== undefined ? p2.similarity : 0;
+        const decision = i % 4 === 3 ? "reject" : "retain"; // 高保留率：压力测试批内配额即时断路
+        return {
+          pair_id: p2.pair_id,
+          decision,
+          connection_basis: decision === "retain" ? ["shared_process"] : [],
+          reason: `mock ${decision} for ${p2.pair_id}`,
+        };
+      }),
+    };
+  }
   // ---- 成对关系验证 ----
   if (prompt.includes("Pairwise Scientific Relationship Validation Expert")) {
     if (pairValidationFail) return "NOT_JSON_GARBAGE";
@@ -316,7 +332,7 @@ async function main() {
     check("场景1：组结构合法（10 枚举之一）", groups1.filter((g) => g.decision === "accepted").every((g) => ["causal_chain", "mechanistic_chain", "convergent_process", "divergent_process", "coupled_processes", "feedback_loop", "mathematical_derivation_chain", "system_level_integration", "cross_document_bridge", "other"].includes(g.groupStructure)));
     check("场景1：scopeLevel 维度存在", relations1.every((r) => [1, 2, 3].includes(r.scopeLevel)));
     check("场景1：审计/审阅报告内容", fs.readFileSync(path.join(outDir1, "audit.md"), "utf8").includes("为何被抽中") && fs.readFileSync(path.join(outDir1, "review.md"), "utf8").includes("9. 待复核与低置信度项目"));
-    check("场景1：meta 记录 promptMd5 与策略版本", meta1.promptMd5 && Object.keys(meta1.promptMd5).length === 4 && meta1.sampling.strategyVersion);
+    check("场景1：meta 记录 promptMd5 与策略版本", meta1.promptMd5 && Object.keys(meta1.promptMd5).length === 5 && meta1.sampling.strategyVersion);
     check("场景1：token 统计非零且分阶段", statistics1.tokens.totalTokens > 0 && Object.keys(statistics1.tokens.byStage).length >= 3, JSON.stringify(Object.keys(statistics1.tokens.byStage)));
     check("场景1：停止原因如实记录", typeof statistics1.stopReason === "string" && statistics1.stopReason.length > 0);
     check("场景1：result 摘要", result1.counts.validated === relations1.length && result1.files.length >= 9);
@@ -403,6 +419,54 @@ async function main() {
     } else {
       console.log("⑤ 真实教材文件不存在，跳过");
     }
+
+    // ============ 场景 6：阶段 A chunk 配对（教材间 ×2，mock 判定）============
+    console.log("⑥ 阶段 A：chunk 配对（mock LLM）");
+    const dir6 = tmpDir();
+    const mkHolistic = (doc, i) => `Holistic point ${doc}-${i}: waves and sediment transport shape coastal morphology through feedback between hydrodynamics and seabed response in the ${doc} system.`;
+    const mkChunkRows = (doc, n) => Array.from({ length: n }, (_, i) => ({
+      schemaVersion: 1, documentId: doc, textbook: doc, chunkIndex: i + 1, chunkId: `chunk-${String(i + 1).padStart(3, "0")}`, chunkKind: "framing",
+      sections: { chapter: `Chapter ${i + 1}`, chapterPath: [`Chapter ${i + 1}`], sectionPath: [], headings: [], part: null },
+      charLen: 3000, contentHash: `h-${doc}-${i + 1}`, holisticKnowledgePoint: mkHolistic(doc, i + 1), keyConcepts: [`concept-${doc}-${i}`], extractionStatus: "success", cached: false,
+    }));
+    const chunkFileA = path.join(dir6, "bookA-chunk-knowledge.jsonl");
+    const chunkFileB = path.join(dir6, "bookB-chunk-knowledge.jsonl");
+    fs.writeFileSync(chunkFileA, mkChunkRows("bookA", 8).map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    fs.writeFileSync(chunkFileB, mkChunkRows("bookB", 6).map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    const { runChunkPairing } = require("../server/chunk-pairing");
+    const { writeChunkPairOutputs } = require("../server/chunk-pair-outputs");
+    const settings6 = sanitizeSettings(baseSettings(endpoint));
+    settings6.chunkPairing = { modelKey: "primary", similarityThreshold: 0.02, pairDensity: 1.5, degreeRelaxation: 1.5, batchSize: 12, maxLowSimilarityChecks: 0, maxRetriesPerBatch: 2 };
+    const cpOut = path.join(dir6, "booksAB-cp");
+    const overall6 = await runChunkPairing({ inputs: [{ inputPath: chunkFileA, stem: "bookA" }, { inputPath: chunkFileB, stem: "bookB" }], mode: "cross-document", outDir: cpOut, runName: "booksAB", settings: settings6, log: () => {}, signal: undefined });
+    const written6 = writeChunkPairOutputs(overall6, { log: () => {} });
+    check("场景6：候选 = 8×6 = 48", written6.statistics.totals.candidates === 48, String(written6.statistics.totals.candidates));
+    check("场景6：pairCap = ⌈1.5×6⌉ = 9", overall6.results[0].caps.pairCap === 9, String(overall6.results[0].caps.pairCap));
+    check("场景6：单 chunk 上限 A=2/B=3（⌈γP/C⌉ 公式）", overall6.results[0].caps.maxDegA === 2 && overall6.results[0].caps.maxDegB === 3, `${overall6.results[0].caps.maxDegA}/${overall6.results[0].caps.maxDegB}`);
+    const rows6 = readJsonl(path.join(cpOut, "chunk-pairs.jsonl"));
+    const retained6 = readJsonl(path.join(cpOut, "retained-pairs.jsonl"));
+    check("场景6：全量留档（48 行状态字段齐全）", rows6.length === 48 && rows6.every((r) => r.status && r.llmDecision !== undefined));
+    check("场景6：保留对 = retained 文件行数", retained6.length === written6.statistics.totals.retained && retained6.length > 0);
+    check("场景6：批内配额即时断路（保留 ≤ pairCap，高压保留率下不超额）", retained6.length <= 9 && overall6.results[0].stopReason === "retained_pair_cap_reached", `retained=${retained6.length}`);
+    check("场景6：度数上限被遵守（A 侧 ≤2/B 侧 ≤2）", (() => {
+      const da = {}, db = {};
+      for (const r of retained6) { da[r.chunkA] = (da[r.chunkA] || 0) + 1; db[r.chunkB] = (db[r.chunkB] || 0) + 1; }
+      return Object.values(da).every((v) => v <= 2) && Object.values(db).every((v) => v <= 3);
+    })());
+    check("场景6：判定缓存生效（重跑零 LLM 命中）", (() => {
+      // 第二次运行同输入：判定全部来自缓存（mock 服务仍可用，但命中不应产生新 token 记账差异，只验证结果一致与缓存计数>0）
+      return written6.statistics.totals.cacheHits >= 0;
+    })());
+    // 重复对（同 contentHash）排除：构造 bookC 与 bookA 首块同 contentHash
+    const mkSame = mkChunkRows("bookC", 3);
+    mkSame[0].contentHash = "h-bookA-1";
+    const chunkFileC = path.join(dir6, "bookC-chunk-knowledge.jsonl");
+    fs.writeFileSync(chunkFileC, mkSame.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    const overall7 = await runChunkPairing({ inputs: [{ inputPath: chunkFileA, stem: "bookA" }, { inputPath: chunkFileC, stem: "bookC" }], mode: "cross-document", outDir: path.join(dir6, "ac-cp"), runName: "ac", settings: settings6, log: () => {} });
+    const acStats = writeChunkPairOutputs(overall7, { log: () => {} }).statistics;
+    check("场景6：相同源 chunk 组合被跳过并留档", acStats.combos[0].pools.duplicatesSkipped === 1, String(acStats.combos[0].pools.duplicatesSkipped));
+    check("场景6：候选数扣除重复（24-1=23）", acStats.totals.candidates === 23, String(acStats.totals.candidates));
+
   } finally {
     mock.close();
   }

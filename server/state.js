@@ -69,6 +69,16 @@ const DEFAULT_SETTINGS = {
     explorationFloor: 0.3, // 全局随机探索的最低预算份额（防止退化为排序器）
     similarityBands: { low: [0, 0.08], medium: [0.08, 0.25], high: [0.25, 1] }, // 词法 jaccard 分带
   },
+  chunkPairing: {
+    // 阶段 A：chunk 整体概括配对筛选（教材内/教材间统一算法与提示词）。
+    modelKey: "primary",
+    similarityThreshold: 0.35, // τ：embeddings cosine 阈值（词法回退时自动 ×0.2 缩放）
+    pairDensity: 1.5, // ρ：pairCap = ⌈ρ·min(Ca,Cb)⌉（每教材组合保留对总上限）
+    degreeRelaxation: 1.5, // γ：单 chunk 出现上限 = ⌈γ·pairCap/本侧 chunk 数⌉
+    batchSize: 12, // 每次 LLM 判定的配对数
+    maxLowSimilarityChecks: 0, // 低池随机探索预算（0 = 不限，直至配额/耗尽）
+    maxRetriesPerBatch: 2,
+  },
   validation: {
     modelKey: "primary", // 成对关系验证模型
     pairBatchSize: 8, // 每次 LLM 调用验证的配对数
@@ -143,6 +153,13 @@ function clampSampling(s) {
   s.sampling.maxCandidateChecks = Math.max(0, Math.round(Number(s.sampling.maxCandidateChecks) || 0));
   s.sampling.maxTokensBudget = Math.max(0, Math.round(Number(s.sampling.maxTokensBudget) || 0));
   s.sampling.explorationFloor = Math.min(1, Math.max(0, Number(s.sampling.explorationFloor) || 0));
+  const cp = s.chunkPairing || {};
+  cp.similarityThreshold = Math.min(1, Math.max(0, Number(cp.similarityThreshold) || 0.35));
+  cp.pairDensity = Math.max(0.1, Number(cp.pairDensity) || 1.5);
+  cp.degreeRelaxation = Math.max(1, Number(cp.degreeRelaxation) || 1.5);
+  cp.batchSize = Math.max(2, Math.min(24, Math.round(Number(cp.batchSize) || 12)));
+  cp.maxLowSimilarityChecks = Math.max(0, Math.round(Number(cp.maxLowSimilarityChecks) || 0));
+  cp.maxRetriesPerBatch = Math.max(1, Math.round(Number(cp.maxRetriesPerBatch) || 2));
   return s;
 }
 

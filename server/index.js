@@ -14,8 +14,10 @@ const path = require("path");
 const { spawn } = require("child_process");
 
 const { MODEL_PROVIDERS, loadState, saveState, sanitizeSettings } = require("./state");
-const { scanRoot, scanFiles, isKnowledgeFile, knowledgeStem, findChunksForKnowledge, outputPaths } = require("./scanner");
+const { scanRoot, scanFiles, isKnowledgeFile, knowledgeStem, isChunkKnowledgeFile, chunkKnowledgeStem, findChunksForKnowledge, outputPaths } = require("./scanner");
 const { previewPopulation, runKnowledgeGroups, defaultRunName } = require("./pipeline");
+const { runChunkPairing, defaultChunkPairingRunName } = require("./chunk-pairing");
+const { writeChunkPairOutputs } = require("./chunk-pair-outputs");
 const { listPromptLibrary } = require("./promptlibrary");
 const { buildPromptPreview, writePreviewFile } = require("./promptpreview");
 const { applyManualReview, reviewSummary } = require("./reviewops");
@@ -102,7 +104,13 @@ function normalizeInputs(files) {
   const out = [];
   for (const f of arr) {
     const inputPath = String(f && f.inputPath || "").trim();
-    if (!inputPath || !isKnowledgeFile(inputPath)) continue;
+    if (!inputPath) continue;
+    if (isChunkKnowledgeFile(inputPath)) {
+      // 阶段 A 输入（chunk 整体概括）：无 chunks 上下文
+      out.push({ inputPath, stem: String(f && f.stem || "") || chunkKnowledgeStem(inputPath), chunksPath: "" });
+      continue;
+    }
+    if (!isKnowledgeFile(inputPath)) continue;
     const stem = String(f && f.stem || "") || knowledgeStem(inputPath);
     const chunksPath = f && f.chunksPath !== undefined ? String(f.chunksPath || "") : findChunksForKnowledge(inputPath);
     out.push({ inputPath, stem, chunksPath: chunksPath && fs.existsSync(chunksPath) ? chunksPath : "" });
@@ -118,9 +126,12 @@ function startProcess(body, res) {
   if (busy) return fail(res, 409, "已有任务在运行（先停止或等待完成）");
   const mode = body.mode === "cross-document" ? "cross-document" : "within-document";
   const inputs = normalizeInputs(body.files);
-  if (!inputs.length) return fail(res, 400, "请提供 -knowledge.jsonl 输入（-q-knowledge.jsonl 等其他文件不能作为输入）");
-  if (mode === "within-document" && inputs.length !== 1) return fail(res, 400, "教材内模式每次只接受一份 -knowledge.jsonl");
-  if (mode === "cross-document" && inputs.length < 2) return fail(res, 400, "教材间模式至少需要两份 -knowledge.jsonl");
+  const isStageA = inputs.length && isChunkKnowledgeFile(inputs[0].inputPath);
+  if (!inputs.length) return fail(res, 400, "请提供 -knowledge.jsonl（阶段 B）或 -chunk-knowledge.jsonl（阶段 A）输入");
+  const inputLabel = isStageA ? "-chunk-knowledge.jsonl" : "-knowledge.jsonl";
+  if (inputs.some((i) => isChunkKnowledgeFile(i.inputPath) !== isStageA)) return fail(res, 400, "一次运行不能混用阶段 A（-chunk-knowledge.jsonl）与阶段 B（-knowledge.jsonl）输入");
+  if (mode === "within-document" && inputs.length !== 1) return fail(res, 400, `教材内模式每次只接受一份 ${inputLabel}`);
+  if (mode === "cross-document" && inputs.length < 2) return fail(res, 400, `教材间模式至少需要两份 ${inputLabel}`);
 
   const saved = loadState();
   const settings = sanitizeSettings({ ...saved.settings, ...(body.settings || {}) });
@@ -131,11 +142,11 @@ function startProcess(body, res) {
     } catch { /* 保存失败不阻塞 */ }
   }
 
-  const runName = String(body.runName || "").trim() || defaultRunName(inputs, mode);
-  const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-kg`);
+  const runName = String(body.runName || "").trim() || (isStageA ? defaultChunkPairingRunName(inputs, mode) : defaultRunName(inputs, mode));
+  const outDir = String(body.outDir || "").trim() || path.join(path.dirname(inputs[0].inputPath), `${runName}-${isStageA ? "cp" : "kg"}`);
   const manifestExists = (() => {
     try {
-      return fs.existsSync(outputPaths(outDir, runName).manifest);
+      return fs.existsSync(path.join(outDir, isStageA ? "manifest.json" : outputPaths(outDir, runName).manifest));
     } catch {
       return false;
     }
@@ -152,28 +163,45 @@ function startProcess(body, res) {
   (async () => {
     try {
       if (manifestExists && !force) {
-        jobLog(job, `检测到已有运行产物，按断点续跑继续（force=true 可完全重跑覆盖）：${outDir}`);
+        jobLog(job, `检测到已有运行产物，按断点续跑继续（force=true 可完全重跑覆盖；判定缓存自动复用）：${outDir}`);
       }
-      jobLog(job, `预检模型 ${settings.models.primary.modelId || settings.models.primary.endpoint} …`);
-      const pre = await preflightModel(settings.models.primary, { timeoutMs: 30000, signal });
+      const modelKey = isStageA ? (settings.chunkPairing && settings.chunkPairing.modelKey) || "primary" : "primary";
+      const stageModel = (settings.models && settings.models[modelKey]) || settings.models.primary;
+      jobLog(job, `预检模型 ${stageModel.modelId || stageModel.endpoint} …`);
+      const pre = await preflightModel(stageModel, { timeoutMs: 30000, signal });
       if (!pre.ok) jobLog(job, `⚠ 模型预检未通过（继续尝试运行）：${clip(pre.detail, 160)}`);
       else jobLog(job, `模型预检通过：${clip(pre.detail, 80)}`);
 
-      const result = await runKnowledgeGroups({
-        inputs,
-        mode,
-        outDir,
-        runName,
-        settings,
-        force,
-        signal,
-        log: (line) => jobLog(job, line),
-        onProgress: (progress) => {
-          job.progress = { ...(job.progress || {}), ...progress };
-        },
-      });
-      job.result = result;
-      jobLog(job, `✓ 完成：有效关系 ${result.counts.accepted}，假设 ${result.counts.hypothesis}，组 ${result.counts.groupsAccepted}（停止原因 ${result.stopReason}）`);
+      if (isStageA) {
+        const overall = await runChunkPairing({ inputs, mode, outDir, runName, settings, force, signal, log: (line) => jobLog(job, line), onProgress: (progress) => { job.progress = { ...(job.progress || {}), ...progress }; } });
+        const written = writeChunkPairOutputs(overall, { force, log: (line) => jobLog(job, line) });
+        job.result = {
+          stage: "A_chunk_pairing",
+          outDir,
+          runName,
+          counts: { candidates: written.statistics.totals.candidates, checked: written.statistics.totals.checked, retained: written.statistics.totals.retained, combos: overall.results.length },
+          stopReasons: overall.results.map((r) => `${r.label}: ${r.stopReason}`),
+          tokens: { calls: overall.tokens.calls, totalTokens: overall.tokens.totalTokens },
+          files: written.manifest.files.map((f) => path.join(outDir, f)),
+        };
+        jobLog(job, `✓ 阶段 A 完成：保留 chunk 对 ${written.statistics.totals.retained}（判定 ${written.statistics.totals.checked}/${written.statistics.totals.candidates}，${overall.results.length} 个教材组合）`);
+      } else {
+        const result = await runKnowledgeGroups({
+          inputs,
+          mode,
+          outDir,
+          runName,
+          settings,
+          force,
+          signal,
+          log: (line) => jobLog(job, line),
+          onProgress: (progress) => {
+            job.progress = { ...(job.progress || {}), ...progress };
+          },
+        });
+        job.result = result;
+        jobLog(job, `✓ 完成：有效关系 ${result.counts.accepted}，假设 ${result.counts.hypothesis}，组 ${result.counts.groupsAccepted}（停止原因 ${result.stopReason}）`);
+      }
       job.done = true;
     } catch (e) {
       job.error = e.message;
@@ -282,12 +310,17 @@ function listDir(body, res) {
   let dir = String(body.dir || "").trim();
   const mode = body.mode === "file" ? "file" : "dir";
   const wanted = dir;
+  // file 模式同时识别两种输入：-chunk-knowledge.jsonl（阶段 A）与 -knowledge.jsonl（阶段 B）
   if (!dir) dir = process.env.HOME || path.join(__dirname, "..", ".."); // 空起始目录 → 主目录（原实现返回空列表，弹窗空白）
   while (dir) {
     try {
       const names = fs.readdirSync(dir, { withFileTypes: true });
       const dirs = names.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name).sort((a, b) => a.localeCompare(b)).slice(0, 60);
-      const knowledgeFiles = names.filter((e) => e.isFile() && isKnowledgeFile(e.name)).map((e) => e.name).sort().slice(0, 60);
+      const knowledgeFiles = names
+        .filter((e) => e.isFile() && (isKnowledgeFile(e.name) || isChunkKnowledgeFile(e.name)))
+        .map((e) => e.name)
+        .sort()
+        .slice(0, 60);
       const parent = path.dirname(dir) === dir ? "" : path.dirname(dir);
       return ok(res, { dir, parent, dirs, knowledgeFiles, fallback: wanted !== dir });
     } catch {

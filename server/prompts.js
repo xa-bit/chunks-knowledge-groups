@@ -4,8 +4,9 @@
  * chunks-knowledge-groups 提示词——本项目的单一事实源（Single Source of Truth）。
  * 运行时（validate-pairs/validate-groups）、提示词库、审计共用同一份定义。
  *
- * 四条提示词：
- *   PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN     成对科学关系验证（本项目最重要的 LLM 阶段）
+ * 五条提示词：
+ *   CHUNK_PAIR_RETENTION_PROMPT_EN                 chunk 配对保留判断（阶段 A：只看整体知识概括）
+ *   PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN     成对科学关系验证（阶段 B 核心）
  *   PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN         关系二次复核（可选 judge）
  *   MULTI_GROUP_INTEGRATION_PROMPT_EN              多知识组整合验证（Step 6 改造）
  *   MULTI_GROUP_REVIEW_PROMPT_EN                   知识组二次复核（可选 judge）
@@ -13,6 +14,7 @@
  *
  * 设计约束：提示词不要求两个知识点有术语重合；教材间模式必须说明科学桥接机制；
  * 不得把模型背景知识冒充教材原文证据；hypothesis 必须标注推测性质。
+ * chunk 配对（阶段 A）教材内/教材间共用同一条提示词，且只输入两段整体知识概括。
  */
 
 /** 证据与判定严格性的共用规则块（关系/组验证共用） */
@@ -40,6 +42,69 @@ const RELATION_TYPE_GUIDE_EN = `### relation_type (choose exactly one)
 - structural_analogy: similar mathematical/structural form WITHOUT identical physics. Do not use this when a physical mechanism is actually shared.
 - methodological_connection: the same method, measurement principle, or analysis technique connects them.
 - other: none of the above fits. Do not force a type onto a weak relation.`;
+
+// ---------------------------------------------------------------------------
+// 0. chunk 配对保留判断（阶段 A：Chunk Pair Screening）
+// 占位符：{{candidate_pairs}} 候选配对清单（每对只含两段整体知识概括）。
+// 教材内/教材间统一使用本提示词；不输入正文、知识点细节或章节信息。
+// ---------------------------------------------------------------------------
+
+const CHUNK_PAIR_RETENTION_PROMPT_EN = `# Role: Scientific Chunk-Pair Relevance Evaluator
+
+## Task
+
+Evaluate whether each candidate pair of scientific chunks should be RETAINED for subsequent detailed scientific knowledge-relationship discovery.
+
+For each pair you receive ONLY the overall scientific knowledge summary of the two chunks. Do not assume access to the original chunk text, individual knowledge points, equations, detailed evidence, or any other context.
+
+Decide whether the two summaries indicate a sufficiently meaningful scientific connection or complementarity to justify further analysis. This is a screening decision, not a claim that a confirmed scientific relationship already exists.
+
+## Evaluation Principles
+
+Retain a pair when the two summaries indicate one or more of the following:
+
+1. Related scientific processes or mechanisms.
+2. Shared or interacting scientific variables.
+3. A physical process and its biological, chemical, or environmental consequence.
+4. A scientific model and the system or process it represents.
+5. Complementary scientific concepts that jointly describe a broader system.
+6. A meaningful input-output, driver-response, or transport-response relationship.
+7. A useful methodological or theoretical connection.
+
+Do NOT retain a pair merely because:
+
+- Both chunks belong to the same broad scientific discipline.
+- Their summaries contain similar keywords.
+- They mention the same general system without a meaningful scientific connection.
+- A hypothetical multi-step mechanism can be invented to connect them.
+
+## Important Constraints
+
+- Use only the two supplied summaries.
+- Do not invent detailed mechanisms not indicated by the summaries.
+- Do not claim that a causal relationship has been established.
+- Do not require the pair to prove a complete scientific relationship at this stage: evaluate whether the pair is PROMISING for subsequent detailed analysis.
+- If the summaries are too broad or insufficient to establish a meaningful potential connection, use "uncertain" rather than assuming a relationship.
+
+## Decisions (per pair, choose exactly one)
+
+- "retain": a meaningful scientific connection or complementarity is sufficiently indicated.
+- "reject": the summaries do not indicate a useful connection.
+- "uncertain": the summaries are insufficient for a reliable decision.
+
+Only "retain" decisions enter the retained-pair set. Do not inflate decisions to fill quotas.
+
+## Output
+
+Return valid JSON only, exactly one verdict per pair_id:
+
+{"pair_verdicts":[{"pair_id":"<id>","decision":"retain","connection_basis":["shared_process"],"reason":"one concise sentence based only on the two summaries"}]}
+
+- connection_basis values (choose all that apply): shared_process | shared_variable | driver_response | model_process | complementary_focus | methodological_connection | other.
+- No extra fields. No markdown fences outside JSON.
+
+## Candidate Pairs
+{{candidate_pairs}}`;
 
 // ---------------------------------------------------------------------------
 // 1. 成对科学关系验证（本项目最重要的 LLM 阶段）
@@ -268,6 +333,7 @@ function jsonBlock(value) {
 
 /** 运行时提示词常量表（promptlibrary / selftest 单一事实源守护用） */
 const PROMPT_REGISTRY = [
+  { key: "CHUNK_PAIR_RETENTION_PROMPT_EN", title: "chunk 配对保留判断（阶段 A）", stage: "chunk_pairing", editable: false, value: CHUNK_PAIR_RETENTION_PROMPT_EN },
   { key: "PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN", title: "成对科学关系验证", stage: "pair_validation", editable: false, value: PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN },
   { key: "PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN", title: "关系二次复核（可选）", stage: "pair_review", editable: false, value: PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN },
   { key: "MULTI_GROUP_INTEGRATION_PROMPT_EN", title: "多知识组整合验证", stage: "group_integration", editable: false, value: MULTI_GROUP_INTEGRATION_PROMPT_EN },
@@ -275,6 +341,7 @@ const PROMPT_REGISTRY = [
 ];
 
 module.exports = {
+  CHUNK_PAIR_RETENTION_PROMPT_EN,
   PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN,
   PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN,
   MULTI_GROUP_INTEGRATION_PROMPT_EN,

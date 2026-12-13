@@ -86,6 +86,30 @@ function kp(i, { prefix = "K", doc = "", chunk = "" } = {}) {
   };
 }
 
+function chunkKnowledgeRow({ documentId, chunkIndex, holistic, chapter = "Chapter 1", concepts = [], status = "success", contentHash = "" }) {
+  return {
+    schemaVersion: 1,
+    documentId,
+    textbook: documentId,
+    chunkIndex,
+    chunkId: `chunk-${String(chunkIndex).padStart(3, "0")}`,
+    chunkKind: "framing",
+    sections: { chapter, chapterPath: [chapter], sectionPath: [], headings: [], part: null },
+    charLen: 3000,
+    contentHash: contentHash || `h-${documentId}-${chunkIndex}`,
+    holisticKnowledgePoint: holistic,
+    keyConcepts: concepts,
+    extractionStatus: status,
+    cached: false,
+  };
+}
+
+function writeChunkKnowledgeFile(dir, name, rows) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  return file;
+}
+
 function writeKnowledgeFile(dir, name, rows) {
   const file = path.join(dir, name);
   fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
@@ -571,7 +595,7 @@ function testOutputsAndRegression() {
   check("人工审阅状态应用（group）", grp.reviewStatus === "manual_accepted");
 
   // 提示词单一事实源
-  check("提示词注册表 4 条", PROMPT_REGISTRY.length === 4, String(PROMPT_REGISTRY.length));
+  check("提示词注册表 5 条", PROMPT_REGISTRY.length === 5, String(PROMPT_REGISTRY.length));
   const lib = listPromptLibrary({});
   check("提示词库与运行时常量同源", lib.every((p, i) => p.content === PROMPT_REGISTRY[i].value && p.key === PROMPT_REGISTRY[i].key));
   check("占位符提取", placeholders("{{a}} {{ b }} {{a}} {{c}}").join(",") === "a,b,c", placeholders("{{a}} {{ b }} {{a}} {{c}}").join(","));
@@ -668,6 +692,73 @@ function testRealSamples() {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// 8. 阶段 A：chunk 整体概括配对（离线：配额公式/输入契约/扫描器甄别/词法相似度/判定缓存键）
+// ---------------------------------------------------------------------------
+
+function testChunkPairing() {
+  console.log("⑧ chunk 配对（阶段 A）");
+  const { pairCapOf, degreeCapOf, decisionCacheKey, jaccard, LEXICAL_THRESHOLD_SCALE } = require("../server/chunk-pairing");
+  const { loadChunkKnowledgeFile, loadChunkInputs } = require("../server/chunk-input");
+  const { isKnowledgeFile, isChunkKnowledgeFile, chunkKnowledgeStem } = require("../server/scanner");
+
+  // 配额公式（design §5）
+  check("pairCap：min(候选, ⌈ρ·min⌉)", pairCapOf(65, 68, 1.5, 4225) === 98 && pairCapOf(65, 68, 1.5, 50) === 50);
+  check("pairCap：ρ=1.5 → 65×68 组合 98", pairCapOf(65, 68, 1.5, 4420) === 98);
+  check("degreeCap：γ=1.5 → A 侧 3 次", degreeCapOf(98, 65, 68, 1.5) === 3, String(degreeCapOf(98, 65, 68, 1.5)));
+  check("degreeCap：B 侧 3 次", degreeCapOf(98, 68, 65, 1.5) === 3, String(degreeCapOf(98, 68, 65, 1.5)));
+  check("degreeCap：小候选空间下界 1", degreeCapOf(2, 100, 100, 1.5) === 1);
+  check("degreeCap：不超过对侧 chunk 数（pairCap 2 时=1）", degreeCapOf(2, 100, 100, 1.5) === 1 && degreeCapOf(98, 65, 68, 1.5) <= 68);
+
+  // 扫描器甄别：阶段 A / 阶段 B 文件区分
+  check("isChunkKnowledgeFile：接受 -chunk-knowledge.jsonl", isChunkKnowledgeFile("/x/A-chunk-knowledge.jsonl"));
+  check("isChunkKnowledgeFile：拒绝 -knowledge.jsonl", !isChunkKnowledgeFile("/x/A-knowledge.jsonl"));
+  check("isKnowledgeFile：拒绝 -chunk-knowledge.jsonl（阶段 A 文件不回流阶段 B）", !isKnowledgeFile("/x/A-chunk-knowledge.jsonl"));
+  check("chunkKnowledgeStem 提取", chunkKnowledgeStem("/x/A-chunk-knowledge.jsonl") === "A");
+
+  // 输入契约
+  const dir = tmpDir();
+  const mkH = (i, tag) => `Holistic summary ${i} about ${tag}: describes ocean waves, sediment transport and morphodynamic feedback in coastal systems.`;
+  const rowsA = [1, 2, 3].map((i) => chunkKnowledgeRow({ documentId: "bookA", chunkIndex: i, holistic: mkH(i, `topicA${i}`), chapter: `Chapter ${i}` }));
+  rowsA.push(chunkKnowledgeRow({ documentId: "bookA", chunkIndex: 4, holistic: "", status: "success" })); // 缺概括 → 跳过
+  rowsA.push(chunkKnowledgeRow({ documentId: "bookA", chunkIndex: 5, holistic: "x", status: "failed" })); // failed → 跳过
+  const fileA = writeChunkKnowledgeFile(dir, "bookA-chunk-knowledge.jsonl", rowsA);
+  const docA = loadChunkKnowledgeFile(fileA, {});
+  check("chunk 输入：有效 3 / 缺概括 1 / failed 1", docA.chunks.length === 3 && docA.stats.emptyHolistic === 1 && docA.stats.failedOrSkipped === 1);
+  check("chunk 输入：holisticHash 稳定", docA.chunks[0].holisticHash && docA.chunks[0].holisticHash.length === 16);
+  check("chunk 输入：keyConcepts 保留", docA.chunks[0].keyConcepts !== undefined);
+
+  const rowsB = [1, 2].map((i) => chunkKnowledgeRow({ documentId: "bookB", chunkIndex: i, holistic: mkH(i, `topicB${i}`), chapter: `Chapter ${i}` }));
+  const fileB = writeChunkKnowledgeFile(dir, "bookB-chunk-knowledge.jsonl", rowsB);
+  const dup = loadChunkInputs([{ inputPath: fileA }, { inputPath: fileA }], { mode: "cross-document" });
+  check("chunk 输入：同一教材重复输入报错", !!dup.error && dup.error.includes("重复输入"));
+  const okCross = loadChunkInputs([{ inputPath: fileA }, { inputPath: fileB }], { mode: "cross-document" });
+  check("chunk 输入：教材间两份通过", !okCross.error && okCross.chunks.length === 5);
+  const errWithin = loadChunkInputs([{ inputPath: fileA }, { inputPath: fileB }], { mode: "within-document" });
+  check("chunk 输入：教材内拒绝多文档", !!errWithin.error);
+  const errCross = loadChunkInputs([{ inputPath: fileA }], { mode: "cross-document" });
+  check("chunk 输入：教材间至少两份", !!errCross.error);
+
+  // 词法 jaccard 与阈值缩放
+  check("jaccard：恒等 = 1", jaccard(new Set(["a", "b"]), new Set(["a", "b"])) === 1);
+  check("jaccard：不相交 = 0", jaccard(new Set(["a"]), new Set(["b"])) === 0);
+  check("jaccard：半重叠 = 1/3", jaccard(new Set(["a", "b"]), new Set(["b", "c"])) === 1 / 3);
+  check("词法阈值缩放常量 = 0.2", LEXICAL_THRESHOLD_SCALE === 0.2);
+
+  // 判定缓存键：内容键（与教材组合无关）
+  const fakeModel = { endpoint: "http://x", modelId: "m", temperature: 0.2, maxTokens: 4096 };
+  const ca1 = { holisticHash: "aaa" };
+  const cb1 = { holisticHash: "bbb" };
+  const k1 = decisionCacheKey(ca1, cb1, "prompt", fakeModel);
+  const k2 = decisionCacheKey(cb1, ca1, "prompt", fakeModel);
+  const k3 = decisionCacheKey(ca1, { holisticHash: "ccc" }, "prompt", fakeModel);
+  check("判定缓存键：无方向性", k1 === k2);
+  check("判定缓存键：不同内容不同键", k1 !== k3);
+  const k4 = decisionCacheKey(ca1, cb1, "prompt2", fakeModel);
+  check("判定缓存键：prompt 变化键变化", k1 !== k4);
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -679,6 +770,7 @@ try {
   testValidators();
   testGraphGroups();
   testOutputsAndRegression();
+  testChunkPairing();
   testRealSamples();
 } catch (e) {
   failed++;

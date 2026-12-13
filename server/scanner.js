@@ -10,13 +10,28 @@
 const fs = require("fs");
 const path = require("path");
 
-const KNOWLEDGE_SUFFIX = "-knowledge.jsonl"; // 上游 md-chunks-factual 知识清单（必要输入）
+const KNOWLEDGE_SUFFIX = "-knowledge.jsonl"; // 上游 md-chunks-factual 知识清单（阶段 B 输入：知识点 + 显式关系）
+const CHUNK_KNOWLEDGE_SUFFIX = "-chunk-knowledge.jsonl"; // 上游 chunk 级整体概括（阶段 A 输入：holisticKnowledgePoint）
 const CHUNKS_SUFFIX = "-chunks.jsonl"; // 上游分块正文（可选辅助上下文）
 
-/** 输入必须是上游 md-chunks-factual 的 -knowledge.jsonl；-q-knowledge.jsonl（chunks-q 问题侧产物）不能回流 */
+/**
+ * 阶段 B 输入 = 上游 md-chunks-factual 的 -knowledge.jsonl。
+ * -q-knowledge.jsonl（chunks-q 问题侧产物）与 -chunk-knowledge.jsonl（chunk 级整体概括，
+ * 阶段 A 输入，无 knowledge[] 明细）都不能当作阶段 B 输入回流。
+ */
 function isKnowledgeFile(inputPath) {
   const p = String(inputPath || "");
-  return /-knowledge\.jsonl$/i.test(p) && !/-q-knowledge\.jsonl$/i.test(p);
+  return /-knowledge\.jsonl$/i.test(p) && !/-q-knowledge\.jsonl$/i.test(p) && !/-chunk-knowledge\.jsonl$/i.test(p);
+}
+
+/** 阶段 A 输入 = 上游 <stem>-chunk-knowledge.jsonl（每 chunk 一行整体知识概括） */
+function isChunkKnowledgeFile(inputPath) {
+  return /-chunk-knowledge\.jsonl$/i.test(String(inputPath || ""));
+}
+
+/** 从 -chunk-knowledge.jsonl 路径取 stem */
+function chunkKnowledgeStem(inputPath) {
+  return path.basename(inputPath).replace(/-chunk-knowledge\.jsonl$/i, "").replace(/\.jsonl$/i, "");
 }
 
 /** 从 -knowledge.jsonl 路径取 stem（<stem>-knowledge.jsonl → <stem>，即上游 documentId） */
@@ -151,9 +166,12 @@ function outputPaths(outDir, runName) {
 
 module.exports = {
   KNOWLEDGE_SUFFIX,
+  CHUNK_KNOWLEDGE_SUFFIX,
   CHUNKS_SUFFIX,
   isKnowledgeFile,
+  isChunkKnowledgeFile,
   knowledgeStem,
+  chunkKnowledgeStem,
   findChunksForKnowledge,
   scanRoot,
   scanFiles,

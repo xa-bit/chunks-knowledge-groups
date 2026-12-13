@@ -24,6 +24,7 @@ function placeholders(template) {
 /** 每条提示词的运行时启用状态（随设置变化显示） */
 function stageStatus(stage, settings) {
   const s = settings || {};
+  if (stage === "chunk_pairing") return "启用（阶段 A：-chunk-knowledge.jsonl 输入时运行）";
   if (stage === "pair_validation") return "启用";
   if (stage === "pair_review") return s.validation && s.validation.reviewEnabled ? "启用" : "已关闭（可选）";
   if (stage === "group_integration") return s.groups && s.groups.enabled ? "启用" : "已关闭";
@@ -32,6 +33,7 @@ function stageStatus(stage, settings) {
 }
 
 const STAGE_DESCRIPTIONS = {
+  chunk_pairing: "阶段 A · chunk 配对保留判断：只看两段整体知识概括（retain/reject/uncertain），筛选值得进入阶段 B 详细分析的 chunk 对。",
   pair_validation: "成对科学关系验证：explicit / derived / hypothesis / rejected 四判定 + 受控关系类型。",
   pair_review: "可选 judge 二次复核：过度因果/概念误解/方向错误/证据支持/类比当物理。",
   group_integration: "多知识组整合验证：整体性/共同机制/节点必要性/非罗列/无矛盾。",

@@ -131,6 +131,15 @@ function currentSettings() {
       reviewModelKey: "judge",
     },
     context: { includeChunkContent: $("st-ctx-content").checked, maxChunkChars: num("st-ctx-chars", 6000) },
+    chunkPairing: {
+      modelKey: "primary",
+      similarityThreshold: num("cp-threshold", 0.35),
+      pairDensity: num("cp-rho", 1.5),
+      degreeRelaxation: num("cp-gamma", 1.5),
+      batchSize: num("cp-batch", 12),
+      maxLowSimilarityChecks: num("cp-max-low", 0),
+      maxRetriesPerBatch: (settings.chunkPairing && settings.chunkPairing.maxRetriesPerBatch) || 2,
+    },
     embeddings: (settings.embeddings || {}),
   };
 }
@@ -166,6 +175,12 @@ function applySettings(s) {
   $("st-group-review").checked = !!s.groups?.reviewEnabled;
   $("st-ctx-content").checked = s.context?.includeChunkContent !== false;
   $("st-ctx-chars").value = s.context?.maxChunkChars ?? 6000;
+  const cp = s.chunkPairing || {};
+  $("cp-threshold").value = cp.similarityThreshold ?? 0.35;
+  $("cp-rho").value = cp.pairDensity ?? 1.5;
+  $("cp-gamma").value = cp.degreeRelaxation ?? 1.5;
+  $("cp-batch").value = cp.batchSize ?? 12;
+  $("cp-max-low").value = cp.maxLowSimilarityChecks ?? 0;
   renderModels();
 }
 
@@ -462,9 +477,13 @@ function startPolling(outDirHint) {
       if (job.error) $("process-summary").textContent = `✗ ${job.error}`;
       else {
         const c = job.result && job.result.counts;
-        $("process-summary").textContent = c
-          ? `✓ 完成：有效 ${c.accepted} · 假设 ${c.hypothesis} · 拒绝 ${c.rejected} · 组 ${c.groupsAccepted}（${job.result.stopReason}）`
-          : "✓ 完成";
+        if (job.result && job.result.stage === "A_chunk_pairing") {
+          $("process-summary").textContent = `✓ 阶段 A 完成：保留 chunk 对 ${c.retained}（判定 ${c.checked}/${c.candidates} · ${c.combos} 个组合）→ ${job.result.outDir}`;
+        } else {
+          $("process-summary").textContent = c
+            ? `✓ 完成：有效 ${c.accepted} · 假设 ${c.hypothesis} · 拒绝 ${c.rejected} · 组 ${c.groupsAccepted}（${job.result.stopReason}）`
+            : "✓ 完成";
+        }
         if (job.result && job.result.outDir) $("browse-dir").value = job.result.outDir;
       }
     }
@@ -886,7 +905,7 @@ $("pick-choose-btn").addEventListener("click", () => {
 
 function bindEvents() {
   document.querySelectorAll("input, select, textarea").forEach((el) => {
-    if (el.id.startsWith("set-") || el.id.startsWith("st-")) {
+    if (el.id.startsWith("set-") || el.id.startsWith("st-") || el.id.startsWith("cp-")) {
       el.addEventListener("change", scheduleSave);
       if (el.tagName === "INPUT" && el.type === "text") el.addEventListener("input", scheduleSave);
     }

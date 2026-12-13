@@ -12,12 +12,19 @@ md-chunks-factual (3219，切分+知识提取)
 chunks-q-factual (3218) / q-a-factual (3220)
 ```
 
-## 两种运行模式
+## 两阶段流水线
+
+**阶段 A · chunk 整体概括配对**（`<stem>-chunk-knowledge.jsonl` 输入，产物 `<run-name>-cp/`，中间结果）：
+每 chunk 只用一段整体知识概括（holisticKnowledgePoint）。全组合相似度（embeddings 优先，未配置自动退回词法 jaccard）→ 阈值 τ 分高/低池 → 高池按相似度优先送 LLM 判定（retain / reject / uncertain，只输入两段概括）→ 保留组满配额或高池尽后低池随机无放回探索。动态配额：pairCap = ⌈ρ·min(Ca,Cb)⌉；单 chunk 出现上限 = ⌈γ·pairCap/本侧 chunk 数⌉，达到上限即时剪枝其剩余候选。判定与 embeddings 均按内容哈希缓存，重跑零成本。
+
+**阶段 B · 知识点配对**（`<stem>-knowledge.jsonl` 输入，产物 `<run-name>-kg/`）：读取阶段 A 保留的 chunk 对内部知识点明细，节点级统计抽样 + LLM 成对关系验证 + 知识组发现（即下文全部机制）。
+
+## 两种运行模式（两阶段通用）
 
 | 模式 | 输入 | 配对空间 |
 |---|---|---|
-| **within-document** 教材内 | 一份 `-knowledge.jsonl` | 整本教材单一配对池 C(N,2)（不按 chunk/章节分层；scopeLevel 逐对记录：同 chunk 1 / 跨 chunk 2） |
-| **cross-document** 教材间 | 两份及以上 | 每个教材组合一层（scopeLevel 3），只搜不同教材间的配对 |
+| **within-document** 教材内 | 一份 | 阶段 A：教材内全部 chunk 对（跳过相同源）；阶段 B：整本教材单一配对池 C(N,2) |
+| **cross-document** 教材间 | 两份及以上 | 阶段 A：每两本教材一个组合独立配额；阶段 B：每个教材组合一层 |
 
 > 抽样不分跨 chunk/章层，但每条候选/关系仍**逐对记录 chunk 来源**（nodeA/BChunkId、nodeA/BChunkIndex、chapterPair）与**是否跨 chunk / 跨章**（relationScope、crossChapter），下游可按这些字段过滤。scopeLevel 表示**关系来源范围**，与旧项目 L1/L2/L3 问题复杂度无关。
 
@@ -45,6 +52,16 @@ npm run e2e        # 端到端（本地 mock LLM，完全离线）
 ### CLI
 
 ```bash
+# 阶段 A · chunk 整体概括配对（教材间，多本）
+node scripts/run-chunk-pairing.js --mode cross-document \
+  --input /path/to/A-chunk-knowledge.jsonl \
+  --input /path/to/B-chunk-knowledge.jsonl \
+  --seed 20261213 --threshold 0.35 --rho 1.5 --gamma 1.5
+
+# 教材内（单本）
+node scripts/run-chunk-pairing.js --mode within-document --input /path/to/A-chunk-knowledge.jsonl
+
+# 阶段 B · 知识点配对
 # 教材内
 node scripts/run-knowledge-groups.js \
   --mode within-document \

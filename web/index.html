@@ -200,7 +200,16 @@
         <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="set-dynamic" checked /> 动态调整各层预算（有界 0.5–2.0，不做接受率优化器）</label>
       </div>
 
-      <h3 class="field-label">阶段</h3>
+      <h3 class="field-label">阶段 A：chunk 整体概括配对（-chunk-knowledge.jsonl 输入时生效；相似度筛选 + 动态配额，产物 &lt;run-name&gt;-cp/ 为中间结果，供阶段 B 消费）</h3>
+      <div class="check-grid">
+        <label class="field"><span>相似度阈值 τ（embeddings cosine；词法回退时自动 ×0.2）</span><input type="text" id="cp-threshold" style="width: 90px" value="0.35" /></label>
+        <label class="field"><span>配对密度 ρ（pairCap = ⌈ρ·min(Ca,Cb)⌉）</span><input type="text" id="cp-rho" style="width: 90px" value="1.5" /></label>
+        <label class="field"><span>频次松弛 γ（单 chunk 上限 = ⌈γ·pairCap/本侧数⌉）</span><input type="text" id="cp-gamma" style="width: 90px" value="1.5" /></label>
+        <label class="field"><span>每批判定配对数</span><input type="text" id="cp-batch" style="width: 90px" value="12" /></label>
+        <label class="field"><span>低池随机探索预算（0 = 不限）</span><input type="text" id="cp-max-low" style="width: 90px" value="0" /></label>
+      </div>
+
+      <h3 class="field-label">阶段 B：知识点配对</h3>
       <div class="check-grid">
         <label class="checkbox-field"><input type="checkbox" id="st-pair-review" /> 关系二次复核（judge 复核 accepted/hypothesis，批 <input type="text" id="st-pair-review-bs" style="width: 46px" value="8" />）</label>
         <label class="checkbox-field"><input type="checkbox" id="st-groups" checked /> 多知识组发现与整合验证（primary，批 <input type="text" id="st-group-bs" style="width: 46px" value="4" />）</label>
