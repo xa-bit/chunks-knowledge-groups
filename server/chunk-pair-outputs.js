@@ -156,19 +156,28 @@ function buildAuditMarkdown(overall, statistics) {
     L.push(`- 停止原因：**${c.stopReason}**`);
     const combo = overall.results.find((x) => x.label === c.bookPair);
     if (combo) {
-      const mdReason = (s) => String(s || "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").slice(0, 160);
+      const mdText = (s) => String(s || "").replace(/\r?\n/g, " ").trim();
+      /** 逐对分块：带两段整体知识概括全文（审核时无需翻其他文件） */
+      const pairBlock = (r, i, verdict) => {
+        const f = r._final || {};
+        const title = verdict === "retain"
+          ? `依据 ${(f.connectionBasis || []).join("+") || "-"}`
+          : verdict === "reject" ? "拒绝" : "概括信息不足";
+        L.push(`#### ${i}. ${r.a.chunkId} ⇄ ${r.b.chunkId} · 相似度 ${r.sim} · ${title}`);
+        L.push("");
+        L.push(`- **A（${r.a.documentId} · ${r.a.chapter || "无章节"} · ${r.a.chunkId}）**`);
+        L.push(`  > ${mdText(r.a.holistic)}`);
+        L.push(`- **B（${r.b.documentId} · ${r.b.chapter || "无章节"} · ${r.b.chunkId}）**`);
+        L.push(`  > ${mdText(r.b.holistic)}`);
+        L.push(`- 模型理由：${mdText(f.reason) || "（无）"}`);
+        L.push("");
+      };
       // ---- 保留组（进入阶段 B）----
       L.push("");
-      L.push(`### ✅ 保留的 chunk 对（${combo.retained.length} 对，阶段 B 输入）`);
+      L.push(`### ✅ 保留的 chunk 对（${combo.retained.length} 对，阶段 B 输入；含两段整体知识概括全文）`);
       L.push("");
       if (combo.retained.length) {
-        L.push("| chunk 对 | 相似度 | 判定依据 | 理由 |");
-        L.push("|---|---|---|---|");
-        for (const r of combo.retained.slice(0, 200)) {
-          const f = r._final || {};
-          L.push(`| ${r.a.chunkId} ⇄ ${r.b.chunkId} | ${r.sim} | ${(f.connectionBasis || []).join("+") || "-"} | ${mdReason(f.reason)} |`);
-        }
-        if (combo.retained.length > 200) L.push(`| …共 ${combo.retained.length} 对（仅列前 200，全量见 retained-pairs.jsonl） | | | |`);
+        combo.retained.forEach((r, i) => pairBlock(r, i + 1, "retain"));
       } else {
         L.push("（本组合无保留对）");
       }
@@ -176,16 +185,13 @@ function buildAuditMarkdown(overall, statistics) {
       const judged = combo.records.filter((r) => r._final && (r._final.status === "llm_rejected" || r._final.status === "llm_uncertain"));
       const rejected = judged.filter((r) => r._final.status === "llm_rejected").sort((x, y) => (y.sim || 0) - (x.sim || 0));
       const uncertain = judged.filter((r) => r._final.status === "llm_uncertain").sort((x, y) => (y.sim || 0) - (x.sim || 0));
+      const REJECT_SHOW = 50;
       L.push("");
-      L.push(`### ❌ 被拒绝的 chunk 对（reject ${rejected.length} 对；仅列相似度最高的前 150，全量见 chunk-pairs.jsonl）`);
+      L.push(`### ❌ 被拒绝的 chunk 对（reject ${rejected.length} 对；按相似度降序列前 ${Math.min(rejected.length, REJECT_SHOW)} 对并附概括全文，全量见 chunk-pairs.jsonl）`);
       L.push("");
       if (rejected.length) {
-        L.push("| chunk 对 | 相似度 | 理由 |");
-        L.push("|---|---|---|");
-        for (const r of rejected.slice(0, 150)) {
-          L.push(`| ${r.a.chunkId} ⇄ ${r.b.chunkId} | ${r.sim} | ${mdReason(r._final.reason)} |`);
-        }
-        if (rejected.length > 150) L.push(`| …共 ${rejected.length} 对（仅列前 150） | | |`);
+        rejected.slice(0, REJECT_SHOW).forEach((r, i) => pairBlock(r, i + 1, "reject"));
+        if (rejected.length > REJECT_SHOW) L.push(`…其余 ${rejected.length - REJECT_SHOW} 对仅存档于 chunk-pairs.jsonl（判定理由同格式）。`);
       } else {
         L.push("（无）");
       }
@@ -194,12 +200,7 @@ function buildAuditMarkdown(overall, statistics) {
       L.push(`### ⚠️ 待人工复核（uncertain ${uncertain.length} 对，概括信息不足以判定）`);
       L.push("");
       if (uncertain.length) {
-        L.push("| chunk 对 | 相似度 | 理由 |");
-        L.push("|---|---|---|");
-        for (const r of uncertain.slice(0, 100)) {
-          L.push(`| ${r.a.chunkId} ⇄ ${r.b.chunkId} | ${r.sim} | ${mdReason(r._final.reason)} |`);
-        }
-        if (uncertain.length > 100) L.push(`| …共 ${uncertain.length} 对（仅列前 100） | | |`);
+        uncertain.forEach((r, i) => pairBlock(r, i + 1, "uncertain"));
       } else {
         L.push("（无）");
       }

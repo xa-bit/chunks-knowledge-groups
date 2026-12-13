@@ -450,6 +450,7 @@ async function main() {
     check("场景6：批内配额即时断路（保留 ≤ pairCap，高压保留率下不超额）", retained6.length <= 9 && overall6.results[0].stopReason === "retained_pair_cap_reached", `retained=${retained6.length}`);
     const audit6 = fs.readFileSync(path.join(cpOut, "audit.md"), "utf8");
     check("场景6：audit.md 保留/拒绝/待复核分节", audit6.includes("✅ 保留的 chunk 对") && audit6.includes("❌ 被拒绝的 chunk 对") && audit6.includes("⚠️ 待人工复核"), "缺少分节标题");
+    check("场景6：audit.md 内嵌两段整体知识概括全文", audit6.includes("Holistic point bookA") && audit6.includes("Holistic point bookB"), "缺少概括正文");
     check("场景6：度数上限被遵守（A 侧 ≤2/B 侧 ≤2）", (() => {
       const da = {}, db = {};
       for (const r of retained6) { da[r.chunkA] = (da[r.chunkA] || 0) + 1; db[r.chunkB] = (db[r.chunkB] || 0) + 1; }
