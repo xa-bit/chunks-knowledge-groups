@@ -79,6 +79,18 @@ const DEFAULT_SETTINGS = {
     maxLowSimilarityChecks: 0, // 低池随机探索预算（0 = 不限，直至配额/耗尽）
     maxRetriesPerBatch: 2,
   },
+  crossChunk: {
+    // 跨 chunk 综合知识点发现（Stage 2–5，消费阶段 A 保留对 + 完整单块知识 inventory）
+    analysisModelKey: "primary", // Stage 2+3 关系分析与二次筛选
+    synthesisModelKey: "primary", // Stage 4 跨 chunk 综合知识点生成（+ 至多 1 轮修订）
+    judgeModelKey: "judge", // Stage 5 独立质量验证（judge 未配置时自动回退 primary 并审计标记）
+    maxRevisionRounds: 1, // revise 最多修订 1 轮（绝不无限循环刷通过）
+    includeChunkContent: true, // -chunks.jsonl 可用时作为辅助证据校验源（不替代完整 inventory）
+    maxChunkChars: 6000, // 辅助正文截断上限（inventory 本身永不截断丢弃知识点）
+    inventoryCharBudget: 24000, // 单次 Stage 2 调用双方 inventory 字符软上限，超限自动分批覆盖+汇总
+    maxRetriesPerCall: 2,
+    maxTokensBudget: 0, // 0 = 不限
+  },
   validation: {
     modelKey: "primary", // 成对关系验证模型
     pairBatchSize: 8, // 每次 LLM 调用验证的配对数
@@ -160,6 +172,12 @@ function clampSampling(s) {
   cp.batchSize = Math.max(2, Math.min(24, Math.round(Number(cp.batchSize) || 12)));
   cp.maxLowSimilarityChecks = Math.max(0, Math.round(Number(cp.maxLowSimilarityChecks) || 0));
   cp.maxRetriesPerBatch = Math.max(1, Math.round(Number(cp.maxRetriesPerBatch) || 2));
+  const cc = s.crossChunk || {};
+  cc.maxRevisionRounds = Math.min(2, Math.max(0, Math.round(Number(cc.maxRevisionRounds) ?? 1)));
+  cc.maxChunkChars = Math.max(500, Math.round(Number(cc.maxChunkChars) || 6000));
+  cc.inventoryCharBudget = Math.max(8000, Math.round(Number(cc.inventoryCharBudget) || 24000));
+  cc.maxRetriesPerCall = Math.max(1, Math.round(Number(cc.maxRetriesPerCall) || 2));
+  cc.maxTokensBudget = Math.max(0, Math.round(Number(cc.maxTokensBudget) || 0));
   return s;
 }
 

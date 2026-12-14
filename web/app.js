@@ -131,6 +131,16 @@ function currentSettings() {
       reviewModelKey: "judge",
     },
     context: { includeChunkContent: $("st-ctx-content").checked, maxChunkChars: num("st-ctx-chars", 6000) },
+    crossChunk: {
+      analysisModelKey: "primary",
+      synthesisModelKey: "primary",
+      judgeModelKey: $("cc-judge").value || "judge",
+      maxRevisionRounds: num("cc-rev-rounds", 1),
+      includeChunkContent: $("cc-ctx").checked,
+      maxChunkChars: num("st-ctx-chars", 6000),
+      inventoryCharBudget: num("cc-inv-budget", 24000),
+      maxTokensBudget: num("cc-budget", 0),
+    },
     chunkPairing: {
       modelKey: "primary",
       similarityThreshold: num("cp-threshold", 0.35),
@@ -175,6 +185,12 @@ function applySettings(s) {
   $("st-group-review").checked = !!s.groups?.reviewEnabled;
   $("st-ctx-content").checked = s.context?.includeChunkContent !== false;
   $("st-ctx-chars").value = s.context?.maxChunkChars ?? 6000;
+  const cc = s.crossChunk || {};
+  $("cc-judge").value = cc.judgeModelKey || "judge";
+  $("cc-inv-budget").value = cc.inventoryCharBudget ?? 24000;
+  $("cc-rev-rounds").value = cc.maxRevisionRounds ?? 1;
+  $("cc-budget").value = cc.maxTokensBudget ?? 0;
+  $("cc-ctx").checked = cc.includeChunkContent !== false;
   const cp = s.chunkPairing || {};
   $("cp-threshold").value = cp.similarityThreshold ?? 0.35;
   $("cp-rho").value = cp.pairDensity ?? 1.5;
@@ -283,6 +299,63 @@ function renderModels() {
 
 function currentMode() {
   return document.querySelector('input[name="kg-mode"]:checked').value;
+}
+
+function currentStage() {
+  return $("stage-select").value === "cross-chunk" ? "cross-chunk" : "auto";
+}
+
+/** Stage 1 保留对过滤参数（跨 chunk 综合发现任务区） */
+function crossChunkFilter() {
+  const pairIds = $("cc-pairids").value.split(",").map((s) => s.trim()).filter(Boolean);
+  const chunkPairs = $("cc-chunkpairs").value.split(",").map((s) => s.trim()).filter(Boolean);
+  const filter = {};
+  if (pairIds.length) filter.pairIds = pairIds;
+  if (chunkPairs.length) filter.chunkPairs = chunkPairs;
+  if (num("cc-lowest", 0) > 0) filter.lowestSimilarity = num("cc-lowest", 0);
+  if (num("cc-top", 0) > 0) filter.topSimilarity = num("cc-top", 0);
+  if (num("cc-limit", 0) > 0) filter.limit = num("cc-limit", 0);
+  return filter;
+}
+
+function toggleCrossChunkBox() {
+  const on = currentStage() === "cross-chunk";
+  $("crosschunk-box").classList.toggle("hidden", !on);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1 保留对查看（零 LLM）
+// ---------------------------------------------------------------------------
+
+async function viewStage1Pairs() {
+  const stage1Path = $("cc-stage1").value.trim();
+  if (!stage1Path) {
+    alert("请先填写 Stage 1 保留对路径（retained-pairs.jsonl 或 chunk-pairing 目录）");
+    return;
+  }
+  const box = $("cc-stage1-preview");
+  box.classList.remove("hidden");
+  box.innerHTML = '<p class="hint">读取保留对清单中（不调用 LLM）…</p>';
+  try {
+    const body = { stage1Path, files: filesPayload() };
+    const filter = crossChunkFilter();
+    if (filter.lowestSimilarity) body.lowestSimilarity = filter.lowestSimilarity;
+    if (filter.topSimilarity) body.topSimilarity = filter.topSimilarity;
+    if (filter.limit) body.limit = filter.limit;
+    const r = await api("/api/stage1-pairs", body);
+    $("cc-stage1-summary").textContent = `共 ${r.totalPairs} 对 · 当前过滤选中 ${r.selectedCount} 对${r.bundleAvailable ? ` · 知识包可用 ${r.bundleAvailable.available}/${r.bundleAvailable.total}` : ""}`;
+    const rows = (r.pairs || [])
+      .map(
+        (p, i) =>
+          `<tr><td>${i + 1}</td><td>${esc(p.pairId)}</td><td>${esc(p.chunkA)}<br><span class="rel-item-meta">${esc(p.chapterA || "")}</span></td><td>${esc(p.chunkB)}<br><span class="rel-item-meta">${esc(p.chapterB || "")}</span></td><td>${p.similarity == null ? "-" : p.similarity}</td><td>${esc((p.connectionBasis || []).join("+"))}</td></tr>`
+      )
+      .join("");
+    box.innerHTML = `
+      <table class="stats-table"><tr><th>#</th><th>pairId</th><th>Chunk A</th><th>Chunk B</th><th>相似度</th><th>初筛依据</th></tr>${rows}</table>
+      <p class="hint">${(r.pairs || []).length ? "初筛理由见产物目录 chunk-pairing/audit.md。" : "过滤后没有保留对，请调整过滤条件。"}</p>`;
+  } catch (e) {
+    box.innerHTML = `<p class="hint">✗ ${esc(e.message)}</p>`;
+  }
 }
 
 function refreshModeBoxes() {
@@ -433,10 +506,15 @@ async function startProcess() {
     alert("请先选择输入文件（教材间模式需 ≥2 份）");
     return;
   }
+  const isCrossChunk = currentStage() === "cross-chunk";
+  if (isCrossChunk && !$("cc-stage1").value.trim() && !$("output-dir").value.trim()) {
+    alert("跨 chunk 综合发现需要 Stage 1 保留对路径（或先填写输出目录以便自动定位 chunk-pairing/）");
+    return;
+  }
   await saveSettingsNow(); // 启动前强制同步设置
   $("process-summary").textContent = "";
   try {
-    const r = await api("/api/process", {
+    const payload = {
       mode: currentMode(),
       files,
       settings: currentSettings(),
@@ -444,7 +522,13 @@ async function startProcess() {
       outDir: $("output-dir").value.trim(),
       force: $("force").checked,
       async: true,
-    });
+    };
+    if (isCrossChunk) {
+      payload.crossChunk = true;
+      payload.stage1Path = $("cc-stage1").value.trim();
+      Object.assign(payload, crossChunkFilter());
+    }
+    const r = await api("/api/process", payload);
     currentJobId = r.jobId;
     printedLogs = 0;
     $("process-summary").textContent = `任务 ${r.jobId}${r.resume ? "（断点续跑）" : ""} → ${r.outDir}`;
@@ -479,6 +563,8 @@ function startPolling(outDirHint) {
         const c = job.result && job.result.counts;
         if (job.result && job.result.stage === "A_chunk_pairing") {
           $("process-summary").textContent = `✓ 阶段 A 完成：保留 chunk 对 ${c.retained}（判定 ${c.checked}/${c.candidates} · ${c.combos} 个组合）→ ${job.result.outDir}`;
+        } else if (job.result && job.result.counts && job.result.counts.pairsProcessed != null) {
+          $("process-summary").textContent = `✓ 跨 chunk 综合发现完成：retain ${c.pairsRetained}/${c.pairsProcessed} · 主题 ${c.themes} · 候选 ${c.candidates} · 合格 ${c.qualified}（reject ${c.rejected} / uncertain ${c.uncertain}）→ ${job.result.outDir}`;
         } else {
           $("process-summary").textContent = c
             ? `✓ 完成：有效 ${c.accepted} · 假设 ${c.hypothesis} · 拒绝 ${c.rejected} · 组 ${c.groupsAccepted}（${job.result.stopReason}）`
@@ -542,8 +628,19 @@ async function doBrowse() {
       $("browse-layout").classList.add("hidden");
       return;
     }
+    if (browseData.stage === "cross_chunk_synthesis") {
+      renderCrossChunkBrowse();
+      return;
+    }
     $("browse-summary").textContent = `${browseData.relations.length} 条关系 · ${browseData.groups.length} 个组 · 审阅 ${browseData.review.total}`;
     $("browse-open-btn").classList.remove("hidden");
+    $("filter-bar").classList.remove("hidden");
+    // 旧模式视图：隐藏综合发现列表
+    $("qualified-list").classList.add("hidden");
+    $("qualified-list-title").classList.add("hidden");
+    $("assessment-list").classList.add("hidden");
+    $("assessment-list-title").classList.add("hidden");
+    $("relation-list-title").textContent = "关系";
     renderBrowseStats();
     populateFilterOptions();
     renderRelationList();
@@ -551,6 +648,154 @@ async function doBrowse() {
   } catch (e) {
     $("browse-summary").textContent = `✗ ${e.message}`;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 浏览：跨 chunk 综合知识点（三层：pair → bridge themes → candidate + verdict）
+// ---------------------------------------------------------------------------
+
+function renderCrossChunkBrowse() {
+  const d = browseData;
+  const st = d.statistics || {};
+  const s2 = st.stage2Analysis || {};
+  const s3 = st.stage3Screening || {};
+  const s4 = st.stage4Synthesis || {};
+  const s5 = st.stage5Qualification || {};
+  $("browse-summary").textContent = `跨 chunk 综合发现：对 ${s2.pairsAssessed ?? d.assessments.length} · retain ${s3.retain ?? "-"} / reject ${s3.reject ?? "-"} / uncertain ${s3.uncertain ?? "-"} · 主题 ${(st.bridgeThemes || {}).total ?? "-"} · 候选 ${d.candidates.length} · 合格 ${d.qualified.length} / 拒绝 ${s5.reject ?? "-"} / 待定 ${s5.uncertain ?? "-"} · 审阅 ${d.review.total}`;
+  $("browse-open-btn").classList.remove("hidden");
+  $("browse-stats").classList.add("hidden");
+  $("filter-bar").classList.add("hidden");
+  $("browse-layout").classList.remove("hidden");
+  $("relation-list").innerHTML = "";
+  $("relation-list-title").textContent = "（旧模式产物为空——本次为跨 chunk 综合发现运行）";
+  $("group-list").innerHTML = "";
+
+  // 合格综合知识点
+  const qul = $("qualified-list");
+  $("qualified-list-title").classList.remove("hidden");
+  qul.classList.remove("hidden");
+  $("qualified-list-title").textContent = `✅ 合格综合知识点（${d.qualified.length}）`;
+  qul.innerHTML = "";
+  d.qualified.forEach((q) => {
+    const li = document.createElement("li");
+    li.innerHTML = `<div class="rel-item-title"><span class="decision-badge decision-explicit">qualified</span><span class="scope-badge">${esc(q.chunkPair.chunkA.chunkId)} ⇄ ${esc(q.chunkPair.chunkB.chunkId)}</span><span class="rel-item-meta">${esc(q.synthesisId)}</span></div><div class="rel-item-meta">${esc(clip(q.proposition, 110))}${q.reviewStatus && q.reviewStatus !== "pending" ? ` · ${esc(q.reviewStatus)}` : ""}</div>`;
+    li.addEventListener("click", () => {
+      [...qul.children].forEach((x) => x.classList.remove("active"));
+      li.classList.add("active");
+      showQualifiedDetail(q);
+    });
+    qul.appendChild(li);
+  });
+  if (!d.qualified.length) {
+    const li = document.createElement("li");
+    li.innerHTML = '<span class="rel-item-meta">（无合格知识点——retain 对可为零候选，或均未通过 Stage 5；见 rejected-synthesis.jsonl）</span>';
+    qul.appendChild(li);
+  }
+
+  // Stage 2/3 chunk 对判定
+  const asl = $("assessment-list");
+  $("assessment-list-title").classList.remove("hidden");
+  asl.classList.remove("hidden");
+  $("assessment-list-title").textContent = `chunk 对（Stage 2/3 判定，${d.assessments.length}）`;
+  asl.innerHTML = "";
+  d.assessments.forEach((a) => {
+    const li = document.createElement("li");
+    const badge = a.decision === "retain" ? "derived" : a.decision === "reject" ? "rejected" : "hypothesis";
+    li.innerHTML = `<div class="rel-item-title"><span class="decision-badge decision-${badge}">${esc(a.decision)}</span><span class="scope-badge">${esc(a.chunkA)} ⇄ ${esc(a.chunkB)}</span><span class="rel-item-meta">主题 ${a.themeCount ?? (a.connectionThemes || []).length} · ${esc(a.pairId)}</span></div><div class="rel-item-meta">${esc(clip(a.reason || (a.rejectionReasons || [])[0] || "", 110))}</div>`;
+    li.addEventListener("click", () => {
+      [...asl.children].forEach((x) => x.classList.remove("active"));
+      li.classList.add("active");
+      showAssessmentDetail(a);
+    });
+    asl.appendChild(li);
+  });
+}
+
+function ccReviewButtons(id) {
+  return `
+    <div class="review-actions">
+      <button class="secondary mini" data-rv="accept" data-kind="synthesis" data-id="${esc(id)}">接受</button>
+      <button class="secondary mini" data-rv="reject" data-kind="synthesis" data-id="${esc(id)}">拒绝</button>
+      <button class="secondary mini" data-rv="mark_pending" data-kind="synthesis" data-id="${esc(id)}">待验证</button>
+      <input class="review-note-input" data-note="${esc(id)}" placeholder="人工备注（可选）" />
+      <button class="secondary mini" data-rv="note" data-kind="synthesis" data-id="${esc(id)}">保存备注</button>
+    </div>`;
+}
+
+function showQualifiedDetail(q) {
+  const pane = $("detail-pane");
+  const outDir = $("browse-dir").value.trim();
+  const evList = (list) => (list || []).map((e) => `<div class="evidence-quote">${esc(clip(e, 260))}</div>`).join("") || '<span class="rel-item-meta">（无）</span>';
+  const contrib = (c, tag) => `
+    <div class="detail-section"><h4>${tag} 贡献（${esc((c.knowledgePoints || []).map((k) => `${k.localId || "?"}（${k.chunkId}）`).join(", ")) || "无"}）</h4>
+      <div class="prop-block">${esc(c.contribution || "（无说明）")}</div>${evList(c.evidence)}
+      ${(c.evidenceVerified || []).length !== (c.evidence || []).length && (c.evidence || []).length ? '<div class="rel-item-meta">⚠ 部分证据未逐字命中上游语料</div>' : ""}</div>`;
+  const verdict = q.qualification || {};
+  const dims = Object.entries(verdict.dimensionResults || {}).map(([k, v]) => `${k.replace(/_/g, " ")}:${v}`).join(" · ");
+  pane.innerHTML = `
+    <div class="chunk-detail-title"><span class="decision-badge decision-explicit">qualified</span> ${esc(q.synthesisId)} <span class="rel-item-meta">${esc(q.knowledgeType || "")} · 基础 ${esc(q.synthesisBasis || "")} · 涉及 K 节点 ${q.involvedKpCount ?? "?"} · 主题 ${(q.bridgeThemeIds || []).join("/")}</span></div>
+    <div class="detail-section"><h4>综合命题</h4><div class="prop-block">${esc(q.proposition)}</div>
+      ${q.integratedFocus ? `<div class="rel-item-meta">焦点：${esc(q.integratedFocus)}</div>` : ""}</div>
+    <div class="detail-section"><h4>Chunk 对</h4>
+      <div class="rel-item-meta">A：${esc(q.chunkPair.chunkA.documentId)} · ${esc(q.chunkPair.chunkA.chunkId)}（${esc(q.chunkPair.chunkA.chapter || "")}）</div>
+      <div class="prop-block">> ${esc(clip(q.chunkPair.chunkA.holistic, 300))}</div>
+      <div class="rel-item-meta">B：${esc(q.chunkPair.chunkB.documentId)} · ${esc(q.chunkPair.chunkB.chunkId)}（${esc(q.chunkPair.chunkB.chapter || "")}）</div>
+      <div class="prop-block">> ${esc(clip(q.chunkPair.chunkB.holistic, 300))}</div></div>
+    ${contrib(q.contributionA, "A 侧")}
+    ${contrib(q.contributionB, "B 侧")}
+    <div class="detail-section"><h4>整合机制</h4><div class="prop-block">${esc(q.integrationMechanism || "（无）")}</div>
+      ${(q.inferenceSteps || []).length ? `<div class="rel-item-meta">推理链：${esc(q.inferenceSteps.map((s, i) => `${i + 1}) ${s}`).join(" "))}</div>` : ""}
+      ${(q.quantitativeRelations || []).length ? `<div class="rel-item-meta">定量关系：${esc(q.quantitativeRelations.join("；"))}</div>` : ""}
+      ${(q.assumptions || []).length ? `<div class="rel-item-meta">假设：${esc(q.assumptions.join("；"))}</div>` : ""}
+      ${(q.limitations || []).length ? `<div class="rel-item-meta">限制：${esc(q.limitations.join("；"))}</div>` : ""}</div>
+    <div class="detail-section"><h4>Stage 5 审核</h4>
+      <div class="rel-item-meta">${esc(dims || "（无维度记录）")}</div>
+      <div class="prop-block">${esc(verdict.judgeReason || "")}</div></div>
+    <div class="detail-section"><h4>审阅（当前：${esc(q.reviewStatus)}${q.manualReview ? ` · 人工 ${esc(q.manualReview.action)}` : ""}）</h4>${ccReviewButtons(q.synthesisId)}</div>`;
+  bindReviewButtons(pane, outDir, "", async () => {
+    browseData = await api("/api/browse", { outDir: $("browse-dir").value.trim() });
+    renderCrossChunkBrowse();
+    const again = browseData.qualified.find((x) => x.synthesisId === q.synthesisId);
+    if (again) showQualifiedDetail(again);
+  });
+}
+
+function showAssessmentDetail(a) {
+  const pane = $("detail-pane");
+  const themes = a.connectionThemes || [];
+  const themeBlocks = themes
+    .map(
+      (t) => `
+      <div class="detail-section"><h4>主题 ${esc(t.themeId)} · ${esc(t.bridgeType)}（${esc(t.evidenceType)} · 价值 ${esc(t.integrationValue)} · 置信 ${esc(t.confidence)}）</h4>
+        <div class="prop-block">${esc(t.description || "")}</div>
+        <div class="prop-block"><b>机制：</b>${esc(t.mechanisticBridge || "")}</div>
+        <div class="rel-item-meta">A 侧 K：${esc((t.localIdsA || []).join(", ")) || "无"} · B 侧 K：${esc((t.localIdsB || []).join(", ")) || "无"}</div>
+        ${(t.sharedVariables || []).map((v) => `<div class="rel-item-meta">共同变量 ${esc(v.name)}：A=${esc(clip(v.meaningInA, 100))} · B=${esc(clip(v.meaningInB, 100))} · ${esc(clip(v.relationship, 140))}</div>`).join("")}
+        ${(t.evidenceA || []).length ? `<div class="rel-item-meta">A 证据 ✓${(t.evidenceVerified || {}).A ? t.evidenceVerified.A.length : 0}/${t.evidenceA.length}：${esc(clip(t.evidenceA.join(" / "), 200))}</div>` : ""}
+        ${(t.evidenceB || []).length ? `<div class="rel-item-meta">B 证据 ✓${(t.evidenceVerified || {}).B ? t.evidenceVerified.B.length : 0}/${t.evidenceB.length}：${esc(clip(t.evidenceB.join(" / "), 200))}</div>` : ""}
+        ${(t.limitations || []).length ? `<div class="rel-item-meta">限制：${esc(clip(t.limitations.join("；"), 200))}</div>` : ""}</div>`
+    )
+    .join("");
+  const cands = browseData.candidates.filter((c) => c.pairId === a.pairId);
+  const candBlocks = cands
+    .map((c) => {
+      const v = browseData.verdicts.find((x) => x.synthesisId === c.synthesisId) || {};
+      return `<div class="detail-section"><h4>候选 ${esc(c.synthesisId)} → <b>${esc(v.verdict || "(未判定)")}</b>${c.revisionRound ? `（第 ${c.revisionRound} 轮修订）` : ""}</h4>
+        <div class="prop-block">${esc(c.proposition)}</div>
+        <div class="rel-item-meta">A 贡献 [${esc((c.contributionA.knowledgePointIds || []).join(", "))}]：${esc(clip(c.contributionA.contribution, 140))}</div>
+        <div class="rel-item-meta">B 贡献 [${esc((c.contributionB.knowledgePointIds || []).join(", "))}]：${esc(clip(c.contributionB.contribution, 140))}</div>
+        ${v.judgeReason ? `<div class="rel-item-meta">judge：${esc(clip(v.judgeReason, 180))}</div>` : ""}</div>`;
+    })
+    .join("");
+  pane.innerHTML = `
+    <div class="chunk-detail-title"><span class="decision-badge decision-${a.decision === "retain" ? "derived" : a.decision === "reject" ? "rejected" : "hypothesis"}">${esc(a.decision)}</span> ${esc(a.chunkA)} ⇄ ${esc(a.chunkB)} <span class="rel-item-meta">${esc(a.pairId)} · Stage 1 依据 ${esc((a.stage1ConnectionBasis || []).join("+"))}</span></div>
+    <div class="detail-section"><h4>Stage 1 初筛理由</h4><div class="prop-block">${esc(a.stage1Reason || "（无）")}</div></div>
+    <div class="detail-section"><h4>Stage 2/3 总评</h4><div class="prop-block">${esc(a.reason || "（无）")}</div>
+      ${(a.rejectionReasons || []).length ? `<div class="rel-item-meta">拒绝原因：${esc(a.rejectionReasons.join("；"))}</div>` : ""}
+      ${(a.issues || []).length ? `<div class="rel-item-meta">规范化记录：${esc(a.issues.join("；"))}</div>` : ""}
+      ${a.inventoryCoverage && a.inventoryCoverage.batched ? `<div class="rel-item-meta">inventory 超预算分 ${a.inventoryCoverage.batchCount} 批覆盖（零丢弃）</div>` : ""}</div>
+    ${themeBlocks || '<div class="detail-section"><h4>桥接主题</h4><span class="rel-item-meta">（无有效主题）</span></div>'}
+    ${a.decision === "retain" ? candBlocks || '<div class="detail-section"><h4>Stage 4 候选</h4><span class="rel-item-meta">（零候选——该 pair 值得尝试综合但不存在合格的双侧整合，属合法结果）</span></div>' : ""}`;
 }
 
 function renderBrowseStats() {
@@ -763,7 +1008,9 @@ async function doPromptPreview() {
   box.classList.remove("hidden");
   $("pprev-text").value = "生成中（零 LLM）…";
   try {
-    const r = await api("/api/prompt-preview", { mode: currentMode(), files, settings: currentSettings(), outDir: $("output-dir").value.trim() });
+    const payload = { mode: currentMode(), files, settings: currentSettings(), outDir: $("output-dir").value.trim() };
+    if (currentStage() === "cross-chunk" && $("cc-stage1").value.trim()) payload.stage1Path = $("cc-stage1").value.trim();
+    const r = await api("/api/prompt-preview", payload);
     $("pprev-text").value = r.markdown;
     $("pprev-path").textContent = r.file ? `已写入 ${r.file}` : "";
   } catch (e) {
@@ -915,11 +1162,14 @@ $("pick-choose-btn").addEventListener("click", () => {
 
 function bindEvents() {
   document.querySelectorAll("input, select, textarea").forEach((el) => {
-    if (el.id.startsWith("set-") || el.id.startsWith("st-") || el.id.startsWith("cp-")) {
+    if (el.id.startsWith("set-") || el.id.startsWith("st-") || el.id.startsWith("cp-") || el.id.startsWith("cc-")) {
       el.addEventListener("change", scheduleSave);
       if (el.tagName === "INPUT" && el.type === "text") el.addEventListener("input", scheduleSave);
     }
   });
+  $("stage-select").addEventListener("change", toggleCrossChunkBox);
+  $("cc-stage1-pick-btn").addEventListener("click", () => openPicker("out-dir", (dir) => { $("cc-stage1").value = dir; }, $("cc-stage1").value.trim() || "/Users/xsc/d/try"));
+  $("cc-stage1-view-btn").addEventListener("click", viewStage1Pairs);
   $("scan-root").addEventListener("change", scheduleSave);
   $("scan-btn").addEventListener("click", doScan);
   $("pick-root-btn").addEventListener("click", () => openPicker("dir", (dir) => { $("scan-root").value = dir; scheduleSave(); }, $("scan-root").value.trim()));

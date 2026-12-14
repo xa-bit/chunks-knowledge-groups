@@ -314,6 +314,242 @@ Leave corrected_* fields empty unless review_decision is "trim_members" / "revis
 ## Source Context (authoritative)
 {{contextText}}`;
 
+// ---------------------------------------------------------------------------
+// 5. 跨 chunk 关系分析 + 二次筛选（Stage 2+3：整对 chunk 完整知识 inventory）
+// 占位符：{{mode_directive}}；{{pair_payload}} 候选对载荷（双 chunk 全部知识点 + 整体概括）
+// ---------------------------------------------------------------------------
+
+/** Stage 2/3 教材内模式指令 */
+const SYNTH_MODE_WITHIN_DIRECTIVE_EN = `## Run mode: WITHIN-DOCUMENT
+
+Both chunks come from the SAME textbook. Pairs may come from distant chapters: many scientific connections only appear when far-apart sections are combined. Do NOT judge a pair as implausible merely because the two chunks are far apart in the book.`;
+
+/** Stage 2/3 教材间模式指令 */
+const SYNTH_MODE_CROSS_DIRECTIVE_EN = `## Run mode: CROSS-DOCUMENT
+
+The two chunks come from DIFFERENT textbooks. Do NOT treat same-named variables or mechanisms as identical merely because terminology matches; note transferability limits when a quantity defined in one textbook is used in the other. Cross-disciplinary bridges (shared physical process, material transfer, scale coupling) are valid when the mechanism is explicit.`;
+
+const CROSS_CHUNK_ANALYSIS_PROMPT_EN = `{{mode_directive}}
+
+# Role: Cross-Chunk Relationship Analyst and Screener
+
+## Task
+
+You receive ONE candidate chunk pair that already passed a coarse screening based only on the two chunks' overall summaries. Now you see the full scientific knowledge inventory of BOTH chunks (holistic summary + every individual knowledge point with its variables, processes and evidence).
+
+Do two things:
+
+1. RELATIONSHIP ANALYSIS: identify the genuine cross-chunk scientific connections that actually exist between the two knowledge sets (not a restatement of the summaries, not similarity scoring).
+2. SECONDARY SCREENING: decide whether this pair deserves to proceed to integrated-knowledge synthesis.
+
+## Relationship analysis
+
+For every real connection, record a bridge theme. Check specifically for:
+
+- Shared variables: the same physical quantity in both chunks — but ONLY when the two uses genuinely refer to the same quantity (same meaning, comparable scale/role). Same name with different meaning is NOT a connection.
+- Shared mechanisms / processes: the same mechanism at work in both chunks (same process at different scales or stages; one chunk describes the mechanism, the other its consequence).
+- Common drivers: one external factor controls both knowledge systems — state HOW it acts on each side.
+- Driver–response / input–output: one chunk's output is the other's input, with a clear causal direction.
+- Complementary scientific focus: the two chunks describe different aspects of one scientific system, and you can state the specific mechanism that couples the aspects (boundary conditions, coordinates, constraints). "Both are physical oceanography" is NOT a connection.
+- Methodological connection: observation design, sampling, instruments, or analysis methods that concretely complement each other (do not disguise this as physical causation).
+- Constraint / parameter dependence: one chunk supplies boundary conditions, parameter constraints, applicability ranges, or scale limits for the other's system.
+
+For each theme you must give:
+- Which knowledge points on side A participate (use their exact local ids, e.g. "K1").
+- Which knowledge points on side B participate.
+- The concrete mechanistic bridge (the physical/mathematical/methodological link).
+- The relationship type (bridge_type).
+- shared_variables entries whenever the bridge runs through a named quantity: for each, what it means in A, what it means in B, and how the two uses are scientifically connected.
+- Verbatim evidence quotes from either side when the source supports the theme (evidence_a from chunk A, evidence_b from chunk B).
+- evidence_type: "explicit" ONLY if a supplied quote directly establishes the cross-chunk link itself (two chunks mentioning SST separately is NOT explicit); "derived" when the link follows from the two sides' propositions plus well-established science (give the bridge steps in mechanistic_bridge); "hypothesis" when the link is plausible but the mechanism or evidence is incomplete.
+
+Depth requirements: a theme must state what each side contributes, what the bridge is, and what integrated understanding it enables. If removing either side's contribution leaves the same statement intact, it is not a real cross-chunk theme.
+
+A chunk pair may legitimately yield zero, one, or several independent themes. Do not split one mechanism into several worded variants; prefer the few highest-value themes.
+
+## Secondary screening decision
+
+After listing the themes, decide:
+
+- "retain": at least one credible theme exists, with a concrete mechanism, real contribution from both sides, and enough integration value to justify attempting synthesis.
+- "reject": only topical/terminological similarity; shared variables without real physical linkage; forced juxtaposition; or no integration value. Record rejection_reasons.
+- "uncertain": a plausible potential link exists but key mechanisms or evidence are missing, or you cannot tell whether two similarly named concepts denote the same physical quantity. Record what is missing.
+
+Do NOT upgrade "uncertain" to "retain" to fill quotas. A high reject rate is acceptable: passing this screening only means synthesis is worth TRYING, not that a qualified integrated knowledge point will result.
+
+## Output
+
+Return valid JSON only, no markdown fences:
+
+{"pair_id":"<the given pair_id>","decision":"retain","connection_themes":[{"theme_id":"bridge-01","bridge_type":"shared_variable","description":"concise description of this cross-chunk connection","mechanistic_bridge":"the concrete physical/mathematical/methodological link","knowledge_points_a":["K1"],"knowledge_points_b":["K2"],"shared_variables":[{"name":"sea_surface_temperature","meaning_in_a":"...","meaning_in_b":"...","relationship":"how the two uses are scientifically connected"}],"evidence_a":["verbatim quote from chunk A source evidence"],"evidence_b":["verbatim quote from chunk B source evidence"],"evidence_type":"derived","integration_value":"medium","limitations":[],"confidence":"medium"}],"reason":"overall assessment of the pair","rejection_reasons":[]}
+
+- bridge_type: shared_variable | shared_process | common_driver | driver_response | complementary_focus | methodological_connection | constraint_parameter | other.
+- evidence_type: explicit | derived | hypothesis. integration_value / confidence: high | medium | low.
+- knowledge_points_a / knowledge_points_b must use the local knowledge-point ids of the respective chunk inventory exactly as supplied.
+- When decision is "reject" or "uncertain", connection_themes may still list what was examined (often empty); fill rejection_reasons instead.
+- No extra fields.
+
+## Chunk Pair
+
+{{pair_payload}}`;
+
+// ---------------------------------------------------------------------------
+// 6. 跨 chunk 综合知识点生成（Stage 4）
+// 占位符：{{pair_payload}}；{{bridge_payload}} Stage 2 保留的桥接主题（含双方命题）
+// ---------------------------------------------------------------------------
+
+const CROSS_CHUNK_SYNTHESIS_PROMPT_EN = `# Role: Cross-Chunk Integrated Knowledge Synthesizer
+
+## Task
+
+You receive a chunk pair that passed secondary screening, together with its validated bridge themes (each with the participating knowledge points and their propositions from both sides).
+
+Generate the integrated scientific knowledge points that can ONLY be formed by genuinely combining chunk A's and chunk B's knowledge.
+
+## What an integrated knowledge point IS
+
+A single scientific proposition that expresses a real combined understanding: it requires information from BOTH chunks, is more complete than either chunk's own knowledge, and states the mechanism or relation through which the two contributions combine.
+
+It is NOT:
+- a merged summary of the two chunks;
+- two propositions joined by "and", "while" or "whereas";
+- a restatement of one knowledge point with the other as decoration;
+- a causal chain invented for the occasion without support.
+
+## How to work from the bridge themes
+
+For each theme worth integrating (you may skip weak ones):
+1. Read the A-side and B-side knowledge points it connects.
+2. Determine what each side indispensably contributes.
+3. Find the real combined statement: a mechanism, a quantitative relation, a constrained applicability, or a coupled-process description that neither side can fully state alone.
+4. Express it as one clear scientific proposition at an appropriate abstraction level.
+5. Run the counterfactual check: remove A's contribution — can B alone still fully support the proposition? Remove B's — can A? If either side is removable, the candidate is probably a rewrite, not an integration: do not emit it, or fix it.
+
+## Rules
+
+- Use each bridge theme's mechanistic bridge as the scientific lead, but go beyond restating it: the proposition must be the resulting KNOWLEDGE, not the description of the link.
+- One theme yields at most one integrated knowledge point; several genuinely independent mechanisms may yield several. Zero is a valid outcome — do not force candidates.
+- Include only relations/equations that the supplied knowledge or well-established science supports; do not add formulas for the sake of looking integrated.
+- Do not upgrade correlations to causation, and do not present methodological complementarity as physical causation.
+- State direction, conditions, and applicable scales inside the proposition when needed.
+- inference_steps: the reasoning chain from the two sides' propositions to the integrated proposition (required for derived candidates).
+- contribution_a / contribution_b: the participating local knowledge point ids and one-sentence indispensable contribution of that side; evidence: verbatim quotes from that side supporting its contribution.
+- synthesis_basis: "explicit" only if the integrated statement is directly written across the supplied sources; "derived" when it follows from the two sides plus well-established science (the normal case).
+
+## Output
+
+Return valid JSON only, no markdown fences:
+
+{"pair_id":"<the given pair_id>","candidates":[{"bridge_theme_ids":["bridge-01"],"proposition":"the integrated scientific knowledge point","knowledge_type":"mechanism","integrated_focus":"the scientific focus this integrated point addresses","contribution_a":{"knowledge_point_ids":["K1"],"contribution":"what chunk A indispensably contributes","evidence":["verbatim quote from A"]},"contribution_b":{"knowledge_point_ids":["K2"],"contribution":"what chunk B indispensably contributes","evidence":["verbatim quote from B"]},"integration_mechanism":"how the two contributions combine into one understanding","inference_steps":["..."],"quantitative_relations":[],"assumptions":[],"limitations":[],"synthesis_basis":"derived"}]}
+
+- knowledge_type: mechanism | principle | quantitative_relationship | methodological | comparison | other.
+- knowledge_point_ids use the local ids exactly as supplied in the bridge payload.
+- Return {"pair_id":"...","candidates":[]} when no genuine integration exists for this pair.
+- No extra fields.
+
+## Chunk Pair
+
+{{pair_payload}}
+
+## Validated Bridge Themes
+
+{{bridge_payload}}`;
+
+// ---------------------------------------------------------------------------
+// 7. 综合知识点质量验证（Stage 5，独立 judge）
+// 占位符：{{candidates_payload}} 待审候选（含双方贡献与证据）；{{contextText}} 双 chunk 辅助正文
+// ---------------------------------------------------------------------------
+
+const CROSS_CHUNK_QUALIFICATION_PROMPT_EN = `# Role: Integrated Knowledge Qualification Judge
+
+## Task
+
+You are an independent judge auditing integrated (cross-chunk) knowledge points generated by another model. For EACH candidate, verify whether it is a scientifically correct, well-sourced, genuinely integrated knowledge point that deserves to be kept.
+
+The generating model's own confidence claims are irrelevant. Judge only from the supplied material.
+
+## Audit dimensions (per candidate)
+
+A. scientific_correctness — Is the statement scientifically right? Any concept confusion, wrong causal direction, wrong variable/scale relations, implausible inference?
+B. evidence_both_chunks — Does the A-side evidence genuinely support the A-side contribution as claimed, and the B-side evidence the B-side contribution? Any fact the sources do not support? Any content misattributed to the wrong side? Is one side's contribution actually empty or decorative?
+C. genuine_integration — THE key dimension. Is there a real cross-chunk integration with an explainable bridge mechanism — or is this just two propositions concatenated (joined by and/while/whereas), or a parallel summary of A and B? Would the proposition still stand (unchanged in substance) if one side's knowledge were removed?
+D. scientific_value — Does the integrated understanding exceed its sources: a more complete explanation, a revealed link between variables/processes/scales/methods, a clarified mechanism? Is it worth keeping as a standalone cross-chunk knowledge point?
+E. proposition_quality — One unified focus? Not overly broad, not overloaded with unrelated mechanisms, no vague phrasing, conditions/directions/scope stated where needed?
+F. non_duplication — Is it a rewrite of one of the original knowledge points (compare the supplied source knowledge points), or a duplicate of another candidate in this list? Judge by scientific content and mechanism, not wording.
+G. scope_limitations — Local relations over-generalized? Missing premises? Empirical relations presented as universal laws? Hypothesis stated as confirmed? Evidence level over-claimed?
+
+## Hard conditions
+
+A candidate can only be "qualified" if ALL of the following hold simultaneously:
+1. Both sides have traceable, substantive contributions.
+2. A reasonable, clearly stated bridge mechanism connects them.
+3. The final proposition is scientifically sound.
+4. It is NOT a juxtaposition or concatenation of two knowledge points.
+5. No severe evidence gap, causal error, or concept confusion.
+6. It has independent integrated scientific value.
+
+No high score on other dimensions can compensate for a failed hard condition.
+
+## Verdict (choose exactly one per candidate)
+
+- "qualified": meets all hard conditions — keep.
+- "revise": the core scientific integration is sound, but the proposition or its evidence expression needs correction; give concrete revision_suggestions (one round of revision will follow).
+- "reject": scientifically wrong, lacks two-sided contribution, mere concatenation, no independent value, or unsupported claims. List fail_reasons.
+- "uncertain": key evidence or physical conditions are insufficient to judge reliably. State what is missing.
+
+Do not inflate verdicts. Rejecting weak candidates is the normal, expected outcome.
+
+## Output
+
+Return valid JSON only, no markdown fences:
+
+{"synthesis_verdicts":[{"synthesis_id":"<id>","verdict":"qualified","dimension_results":{"scientific_correctness":"pass","evidence_both_chunks":"pass","genuine_integration":"pass","scientific_value":"pass","proposition_quality":"pass","non_duplication":"pass","scope_limitations":"pass"},"fail_reasons":[],"revision_suggestions":[],"judge_reason":"one short sentence","confidence":"medium"}]}
+
+- dimension_results: every dimension "pass" | "fail" | "uncertain" (use "uncertain" only when the supplied material cannot decide it).
+- fail_reasons: filled for reject (and for any failed hard condition). revision_suggestions: filled for revise.
+- confidence: high | medium | low. No extra fields.
+
+## Candidates to Audit
+
+{{candidates_payload}}
+
+## Source Context (per chunk, authoritative for verbatim evidence)
+
+{{contextText}}`;
+
+// ---------------------------------------------------------------------------
+// 8. 综合知识点单轮修订（Stage 5 返回 revise 时触发；最多 1 轮）
+// 占位符：{{pair_payload}}；{{revision_payload}} 原候选 + judge 修改建议
+// ---------------------------------------------------------------------------
+
+const CROSS_CHUNK_REVISION_PROMPT_EN = `# Role: Cross-Chunk Integrated Knowledge Reviser
+
+## Task
+
+An independent judge reviewed your candidate integrated knowledge point and marked it "revise": the core scientific integration is sound, but the proposition, grounding, scope, or contribution attribution needs correction.
+
+Revise the candidate strictly addressing the judge's revision_suggestions while preserving genuine bilateral grounding in both chunks. If you find the suggestions cannot be satisfied without inventing unsupported facts, return {"synthesis_id":"<id>","abandoned":true,"reason":"..."}.
+
+## Rules
+
+- Do NOT introduce new facts or equations unsupported by the two chunks' knowledge points.
+- Fix the specific issues cited by the judge (over-claiming causation, missing conditions/scale, misattributed side contribution, concatenation wording, imprecise evidence quotes).
+- Keep knowledge_point_ids to the exact local ids supplied in the chunk pair.
+
+## Output
+
+Return valid JSON only, no markdown fences:
+
+{"synthesis_id":"<id>","abandoned":false,"candidate":{"bridge_theme_ids":["bridge-01"],"proposition":"the revised integrated scientific knowledge point","knowledge_type":"mechanism","integrated_focus":"...","contribution_a":{"knowledge_point_ids":["K1"],"contribution":"...","evidence":["verbatim quote from A"]},"contribution_b":{"knowledge_point_ids":["K2"],"contribution":"...","evidence":["verbatim quote from B"]},"integration_mechanism":"...","inference_steps":["..."],"quantitative_relations":[],"assumptions":[],"limitations":[],"synthesis_basis":"derived"}}
+
+## Chunk Pair
+
+{{pair_payload}}
+
+## Candidate and Judge Feedback
+
+{{revision_payload}}`;
+
 /** 从 LLM 输出中提取 JSON（容忍 ```json 围栏、前后杂讯、思考标签） */
 function extractJson(text) {
   const { extractJsonFromLLMOutput } = require("./llm-util");
@@ -334,14 +570,24 @@ function jsonBlock(value) {
 /** 运行时提示词常量表（promptlibrary / selftest 单一事实源守护用） */
 const PROMPT_REGISTRY = [
   { key: "CHUNK_PAIR_RETENTION_PROMPT_EN", title: "chunk 配对保留判断（阶段 A）", stage: "chunk_pairing", editable: false, value: CHUNK_PAIR_RETENTION_PROMPT_EN },
-  { key: "PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN", title: "成对科学关系验证", stage: "pair_validation", editable: false, value: PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN },
-  { key: "PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN", title: "关系二次复核（可选）", stage: "pair_review", editable: false, value: PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN },
-  { key: "MULTI_GROUP_INTEGRATION_PROMPT_EN", title: "多知识组整合验证", stage: "group_integration", editable: false, value: MULTI_GROUP_INTEGRATION_PROMPT_EN },
-  { key: "MULTI_GROUP_REVIEW_PROMPT_EN", title: "知识组二次复核（可选）", stage: "group_review", editable: false, value: MULTI_GROUP_REVIEW_PROMPT_EN },
+  { key: "CROSS_CHUNK_ANALYSIS_PROMPT_EN", title: "跨 chunk 关系分析与二次筛选（Stage 2+3）", stage: "cross_chunk_analysis", editable: false, value: CROSS_CHUNK_ANALYSIS_PROMPT_EN },
+  { key: "CROSS_CHUNK_SYNTHESIS_PROMPT_EN", title: "跨 chunk 综合知识点生成（Stage 4）", stage: "cross_chunk_synthesis", editable: false, value: CROSS_CHUNK_SYNTHESIS_PROMPT_EN },
+  { key: "CROSS_CHUNK_QUALIFICATION_PROMPT_EN", title: "综合知识点质量验证（Stage 5 · judge）", stage: "cross_chunk_qualification", editable: false, value: CROSS_CHUNK_QUALIFICATION_PROMPT_EN },
+  { key: "CROSS_CHUNK_REVISION_PROMPT_EN", title: "综合知识点单轮修订（Stage 5 revise）", stage: "cross_chunk_revision", editable: false, value: CROSS_CHUNK_REVISION_PROMPT_EN },
+  { key: "PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN", title: "成对科学关系验证（兼容/旧模式）", stage: "pair_validation", editable: false, value: PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN },
+  { key: "PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN", title: "关系二次复核（兼容/旧模式）", stage: "pair_review", editable: false, value: PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN },
+  { key: "MULTI_GROUP_INTEGRATION_PROMPT_EN", title: "多知识组整合验证（兼容/旧模式）", stage: "group_integration", editable: false, value: MULTI_GROUP_INTEGRATION_PROMPT_EN },
+  { key: "MULTI_GROUP_REVIEW_PROMPT_EN", title: "知识组二次复核（兼容/旧模式）", stage: "group_review", editable: false, value: MULTI_GROUP_REVIEW_PROMPT_EN },
 ];
 
 module.exports = {
   CHUNK_PAIR_RETENTION_PROMPT_EN,
+  CROSS_CHUNK_ANALYSIS_PROMPT_EN,
+  CROSS_CHUNK_SYNTHESIS_PROMPT_EN,
+  CROSS_CHUNK_QUALIFICATION_PROMPT_EN,
+  CROSS_CHUNK_REVISION_PROMPT_EN,
+  SYNTH_MODE_WITHIN_DIRECTIVE_EN,
+  SYNTH_MODE_CROSS_DIRECTIVE_EN,
   PAIRWISE_RELATIONSHIP_VALIDATION_PROMPT_EN,
   PAIRWISE_RELATIONSHIP_REVIEW_PROMPT_EN,
   MULTI_GROUP_INTEGRATION_PROMPT_EN,

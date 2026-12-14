@@ -595,7 +595,7 @@ function testOutputsAndRegression() {
   check("人工审阅状态应用（group）", grp.reviewStatus === "manual_accepted");
 
   // 提示词单一事实源
-  check("提示词注册表 5 条", PROMPT_REGISTRY.length === 5, String(PROMPT_REGISTRY.length));
+  check("提示词注册表 9 条（阶段 A + Stage 2–5 新主流程 4 条 + 旧模式 4 条）", PROMPT_REGISTRY.length === 9, String(PROMPT_REGISTRY.length));
   const lib = listPromptLibrary({});
   check("提示词库与运行时常量同源", lib.every((p, i) => p.content === PROMPT_REGISTRY[i].value && p.key === PROMPT_REGISTRY[i].key));
   check("占位符提取", placeholders("{{a}} {{ b }} {{a}} {{c}}").join(",") === "a,b,c", placeholders("{{a}} {{ b }} {{a}} {{c}}").join(","));
@@ -761,6 +761,340 @@ function testChunkPairing() {
 }
 
 // ---------------------------------------------------------------------------
+// 9. 跨 chunk 综合知识点发现（Stage 2–5：数据契约 / 解析校验器 / 产物 / 审阅，离线零 LLM）
+// ---------------------------------------------------------------------------
+
+function testCrossChunkSynthesis() {
+  console.log("⑨ 跨 chunk 综合发现（Stage 2–5）");
+  const {
+    loadStage1RetainedPairs,
+    selectStage1Pairs,
+    loadChunkBundles,
+    planInventoryBatches,
+    resolveLocalKpIds,
+    serializeKnowledgePoint,
+  } = require("../server/chunk-bundle");
+  const {
+    parsePairAssessment,
+    parseSynthesisCandidates,
+    parseSynthesisVerdicts,
+    parseRevision,
+    synthesisIdOf,
+  } = require("../server/cross-chunk-pipeline");
+  const { writeCrossChunkOutputs, loadPreviousCrossChunk, applyCrossChunkReviewState } = require("../server/cross-chunk-outputs");
+  const { applyManualReview, reviewSummary } = require("../server/reviewops");
+  const { crossChunkOutputPaths } = require("../server/scanner");
+  const { newTokenStats } = require("../server/llm");
+  const {
+    PAIR_ASSESSMENT_DECISIONS,
+    BRIDGE_THEME_TYPES,
+    SYNTH_VERDICTS,
+    SYNTH_CHECK_DIMS,
+    SYNTH_STRATEGY_VERSION,
+  } = require("../server/enums");
+
+  check("枚举：二次判定三值", PAIR_ASSESSMENT_DECISIONS.join(",") === "retain,reject,uncertain");
+  check("枚举：桥接主题 8 类（A–G + other）", BRIDGE_THEME_TYPES.length === 8 && BRIDGE_THEME_TYPES.includes("constraint_parameter") && BRIDGE_THEME_TYPES.includes("methodological_connection"));
+  check("枚举：Stage 5 判定四值 + 七维度", SYNTH_VERDICTS.join(",") === "qualified,revise,reject,uncertain" && SYNTH_CHECK_DIMS.length === 7);
+  check("枚举：策略版本常量", SYNTH_STRATEGY_VERSION === "cross-chunk-synthesis-v1");
+
+  // ---- 测试数据：knowledge + chunk-knowledge + retained-pairs ----
+  const dir = tmpDir();
+  const kRows = [];
+  for (let c = 1; c <= 3; c++) {
+    const kps = [1, 2].map((i) => ({
+      ...kp(i),
+      proposition: `Chunk ${c} knowledge ${i}: wave-driven sediment transport and turbulence mixing constrain coastal morphology.`,
+      sourceEvidence: [`Verbatim evidence sentence for chunk ${c} point ${i} appears in the source text.`],
+    }));
+    kRows.push({
+      ...knowledgeRow({ documentId: "bookD", chunkIndex: c, chapter: `Chapter ${c}`, knowledge: kps }),
+      mathTargets: [
+        {
+          id: "M1",
+          type: "quantitative_relationship",
+          statement: `Transport scales with wave energy in chunk ${c}.`,
+          equations: ["$Q = k E$"],
+          variables: [{ symbol: "E", meaning: "wave energy" }],
+          assumptions: ["shallow water"],
+          applicability: "nearshore",
+          linkedPoints: ["K1"],
+          sourceEvidence: [`Verbatim evidence sentence for chunk ${c} point 1 appears in the source text.`],
+        },
+      ],
+    });
+  }
+  const kFile = writeKnowledgeFile(dir, "bookD-knowledge.jsonl", kRows);
+  const ckFile = writeChunkKnowledgeFile(dir, "bookD-chunk-knowledge.jsonl", [1, 2, 3].map((i) => chunkKnowledgeRow({ documentId: "bookD", chunkIndex: i, holistic: `Holistic ${i}: waves and sediment exchange across the coastal system.` })));
+  const retFile = path.join(dir, "retained-pairs.jsonl");
+  fs.writeFileSync(
+    retFile,
+    [
+      { pairId: "P-1", documentA: "bookD", documentB: "bookD", chunkA: "chunk-001", chunkB: "chunk-002", chunkAIndex: 1, chunkBIndex: 2, similarity: 0.5, connectionBasis: ["shared_process"], reason: "r1" },
+      { pairId: "P-2", documentA: "bookD", documentB: "bookD", chunkA: "chunk-002", chunkB: "chunk-003", chunkAIndex: 2, chunkBIndex: 3, similarity: 0.1, connectionBasis: ["complementary_focus"], reason: "r2" },
+      { pairId: "P-3", documentA: "bookD", documentB: "bookD", chunkA: "chunk-001", chunkB: "chunk-003", chunkAIndex: 1, chunkBIndex: 3, similarity: 0.9, connectionBasis: ["shared_variable"], reason: "r3" },
+      { pairId: "P-BAD", documentA: "bookD", chunkB: "chunk-003" }, // 缺字段 → invalid
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n") + "\n",
+    "utf8"
+  );
+
+  // ---- Stage 1 读取与过滤 ----
+  const stage1 = loadStage1RetainedPairs(retFile);
+  check("Stage1：读取保留对 3 + invalid 1", !stage1.error && stage1.pairs.length === 3 && stage1.invalidCount === 1, stage1.error || `${stage1.pairs.length}/${stage1.invalidCount}`);
+  check("Stage1：chunkKey 组装", stage1.pairs[0].chunkKeyA === "bookD::chunk-001" && stage1.pairs[0].chunkKeyB === "bookD::chunk-002");
+  const missing = loadStage1RetainedPairs(path.join(dir, "nope"));
+  check("Stage1：缺文件报错", !!missing.error);
+  const selLow = selectStage1Pairs(stage1.pairs, { lowestSimilarity: 2 });
+  check("过滤：lowest 2 → 相似度最低两对（升序）", selLow.length === 2 && selLow[0].similarity === 0.1 && selLow[1].similarity === 0.5);
+  const selTop = selectStage1Pairs(stage1.pairs, { topSimilarity: 1 });
+  check("过滤：top 1 → 最高对", selTop.length === 1 && selTop[0].pairId === "P-3");
+  const selIds = selectStage1Pairs(stage1.pairs, { pairIds: ["P-2"] });
+  check("过滤：按 pairId", selIds.length === 1 && selIds[0].pairId === "P-2");
+  const selCp = selectStage1Pairs(stage1.pairs, { chunkPairs: ["chunk-003:chunk-001"] });
+  check("过滤：按 chunk 对（顺序无关）", selCp.length === 1 && selCp[0].pairId === "P-3");
+
+  // ---- ChunkBundle：完整知识包 ----
+  const data = loadChunkBundles([{ inputPath: kFile, stem: "bookD", chunkKnowledgePath: ckFile, chunksPath: "" }]);
+  check("Bundle：加载无错", !data.error && data.bundlesByKey.size === 3, data.error || "");
+  const b1 = data.bundlesByKey.get("bookD::chunk-001");
+  check("Bundle：holistic 来自 -chunk-knowledge", b1.holistic.startsWith("Holistic 1") && b1.holisticSource === "chunk_knowledge");
+  check("Bundle：K 节点 + 短 id 索引", b1.knowledgePoints.length === 2 && b1.kpByLocalId.get("K1").nodeId === "bookD::chunk-001::K1");
+  check("Bundle：mathTargets 标准化（方程/变量/假设/linkedPoints）", b1.mathTargets.length === 1 && b1.mathTargets[0].equations[0] === "$Q = k E$" && b1.mathTargets[0].variables[0].symbol === "E" && b1.mathTargets[0].linkedPoints[0] === "K1");
+  check("Bundle：证据语料含 KP 证据（逐字校验源）", b1.evidenceCorpus.includes("Verbatim evidence sentence for chunk 1 point 1"));
+  check("Bundle：inventoryHash 稳定", b1.inventoryHash === data.bundlesByKey.get("bookD::chunk-001").inventoryHash && b1.inventoryHash.length === 20);
+  const dataNoCk = loadChunkBundles([{ inputPath: kFile, stem: "bookD", chunkKnowledgePath: path.join(dir, "nonexistent-chunk-knowledge.jsonl"), chunksPath: "" }]);
+  const b1f = dataNoCk.bundlesByKey.get("bookD::chunk-001");
+  check("Bundle：缺整体概括时回退 chunkOverview 并留痕", b1f.holistic.startsWith("purpose of chunk-001") && b1f.holisticSource === "chunk_overview_fallback" && dataNoCk.issues.missingHolisticChunks.length === 3);
+
+  // resolveLocalKpIds：短 id / 完整 nodeId / 非法引用
+  check("resolveLocalKpIds：短 id 解析到全局 nodeId", resolveLocalKpIds(["K2"], b1).valid[0].nodeId === "bookD::chunk-001::K2");
+  check("resolveLocalKpIds：完整 nodeId 也接受", resolveLocalKpIds(["bookD::chunk-001::K1"], b1).valid.length === 1);
+  check("resolveLocalKpIds：非法/悬空引用被过滤", resolveLocalKpIds(["K9", "", "bookD::chunk-001::K1"], b1).invalid.length === 1 && resolveLocalKpIds(["K9"], b1).valid.length === 0);
+  check("serializeKnowledgePoint：字段全保留", Object.keys(serializeKnowledgePoint(b1.knowledgePoints[0])).includes("key_variables") && Object.keys(serializeKnowledgePoint(b1.knowledgePoints[0])).includes("source_evidence"));
+
+  // planInventoryBatches：小对单批全量；大对分批零丢弃
+  const b3 = data.bundlesByKey.get("bookD::chunk-003");
+  const smallPlan = planInventoryBatches(b1, b3, 24000);
+  check("覆盖规划：正常规模单批全量", !smallPlan.batched && smallPlan.batches.length === 1 && smallPlan.coverage.coveredKpsA === b1.knowledgePoints.length && smallPlan.coverage.coveredKpsB === b3.knowledgePoints.length);
+  const bigBundleA = {
+    ...b1,
+    knowledgePoints: Array.from({ length: 12 }, (_, i) => ({
+      ...kp(i + 1),
+      nodeId: `bookD::chunk-001::K${i + 1}`,
+      proposition: `${i + 1}: Long knowledge point about wave-driven turbulence, sediment suspension thresholds and morphodynamic feedback with detailed quantitative scaling relations in estuarine environments. `.repeat(3),
+      sourceEvidence: [`${i + 1}: Long verbatim evidence sentence describing detailed experimental and observational context for the knowledge point in question. `.repeat(3)],
+    })),
+  };
+  const bigPlan = planInventoryBatches(bigBundleA, b3, 5000);
+  check("覆盖规划：超预算自动分批且零丢弃", bigPlan.batched && bigPlan.coverage.batchCount >= 2 && bigPlan.coverage.coveredKpsA === 12 && bigPlan.coverage.coveredKpsB === b3.knowledgePoints.length);
+  const flatA = bigPlan.batches.flatMap((x) => x.kpsA.map((n) => n.nodeId));
+  check("覆盖规划：每个 KP 恰好被一批覆盖（无重复无遗漏）", flatA.length === 12 && new Set(flatA).size === 12);
+
+  // ---- parsePairAssessment（Stage 2/3 校验器） ----
+  const pair1 = stage1.pairs[0];
+  const mkRawTheme = (over = {}) => ({
+    theme_id: "bridge-01",
+    bridge_type: "shared_variable",
+    description: "Wave energy links transport in both chunks.",
+    mechanistic_bridge: "Shared wave-energy control on sediment transport.",
+    knowledge_points_a: ["K1"],
+    knowledge_points_b: ["K2"],
+    shared_variables: [{ name: "wave_energy", meaning_in_a: "driver of transport", meaning_in_b: "same physical quantity", relationship: "identical quantity" }],
+    evidence_a: ["Verbatim evidence sentence for chunk 1 point 1 appears in the source text."],
+    evidence_b: ["Verbatim evidence sentence for chunk 2 point 2 appears in the source text."],
+    evidence_type: "explicit",
+    integration_value: "high",
+    confidence: "high",
+    limitations: [],
+    ...over,
+  });
+  const goodAssess = parsePairAssessment(
+    JSON.stringify({ pair_id: "P-1", decision: "retain", connection_themes: [mkRawTheme()], reason: "real shared variable" }),
+    pair1,
+    b1,
+    data.bundlesByKey.get("bookD::chunk-002")
+  );
+  check("Stage2 解析：retain + 主题全局 nodeId 还原", !goodAssess.error && goodAssess.assessment.decision === "retain" && goodAssess.assessment.connectionThemes[0].nodeIdsA[0] === "bookD::chunk-001::K1" && goodAssess.assessment.connectionThemes[0].nodeIdsB[0] === "bookD::chunk-002::K2");
+  check("Stage2 解析：explicit 证据逐字命中保留", goodAssess.assessment.connectionThemes[0].evidenceType === "explicit" && goodAssess.assessment.connectionThemes[0].evidenceVerified.A.length === 1 && goodAssess.assessment.connectionThemes[0].evidenceVerified.B.length === 1);
+  const badEv = parsePairAssessment(
+    JSON.stringify({ pair_id: "P-1", decision: "retain", connection_themes: [mkRawTheme({ evidence_a: ["This quote does not appear anywhere in the source corpus at all."], evidence_b: ["Also fabricated."] })] }),
+    pair1,
+    b1,
+    data.bundlesByKey.get("bookD::chunk-002")
+  );
+  check("Stage2 解析：explicit 证据未逐字命中 → 降级 derived", badEv.assessment.connectionThemes[0].evidenceType === "derived" && badEv.assessment.connectionThemes[0].evidenceVerified.A.length === 0, badEv.assessment.connectionThemes[0].evidenceType);
+  const danglingTheme = parsePairAssessment(
+    JSON.stringify({ pair_id: "P-1", decision: "retain", connection_themes: [mkRawTheme({ knowledge_points_b: ["K9"] })] }),
+    pair1,
+    b1,
+    data.bundlesByKey.get("bookD::chunk-002")
+  );
+  check("Stage2 解析：单侧悬空引用整主题剔除 + retain 降级 uncertain", danglingTheme.assessment.decision === "uncertain" && danglingTheme.assessment.connectionThemes.length === 0 && danglingTheme.assessment.issues.length >= 2);
+  const noDecision = parsePairAssessment(JSON.stringify({ pair_id: "P-1", connection_themes: [] }), pair1, b1, data.bundlesByKey.get("bookD::chunk-002"));
+  check("Stage2 解析：decision 缺失回填 uncertain", noDecision.assessment.decision === "uncertain");
+  const rejectPair = parsePairAssessment(JSON.stringify({ pair_id: "P-1", decision: "reject", connection_themes: [], rejection_reasons: ["only topical similarity"] }), pair1, b1, data.bundlesByKey.get("bookD::chunk-002"));
+  check("Stage2 解析：reject 原因保留", rejectPair.assessment.decision === "reject" && rejectPair.assessment.rejectionReasons[0] === "only topical similarity");
+
+  // ---- parseSynthesisCandidates（Stage 4 校验器） ----
+  const assess1 = goodAssess.assessment;
+  const b2 = data.bundlesByKey.get("bookD::chunk-002");
+  const rawCand = (over = {}) => ({
+    bridge_theme_ids: ["bridge-01"],
+    proposition: "Wave-driven transport in both chunks is jointly controlled by wave energy, linking deep-water and nearshore fluxes.",
+    knowledge_type: "mechanism",
+    integrated_focus: "cross-chunk transport scaling",
+    contribution_a: { knowledge_point_ids: ["K1"], contribution: "A supplies the wave-energy control.", evidence: ["Verbatim evidence sentence for chunk 1 point 1 appears in the source text."] },
+    contribution_b: { knowledge_point_ids: ["K2"], contribution: "B supplies the suspension threshold.", evidence: ["Verbatim evidence sentence for chunk 2 point 2 appears in the source text."] },
+    integration_mechanism: "Wave energy sets transport capacity in both settings.",
+    inference_steps: ["s1", "s2"],
+    quantitative_relations: ["$Q = k E$"],
+    assumptions: [],
+    limitations: ["nearshore only"],
+    synthesis_basis: "derived",
+    ...over,
+  });
+  const synthOk = parseSynthesisCandidates(JSON.stringify({ pair_id: "P-1", candidates: [rawCand()] }), pair1, assess1, b1, b2);
+  check("Stage4 解析：候选字段与双侧贡献还原", !synthOk.error && synthOk.candidates.length === 1 && synthOk.candidates[0].contributionA.nodeIds[0] === "bookD::chunk-001::K1" && synthOk.candidates[0].contributionB.evidenceVerified.length === 1);
+  check("Stage4 解析：synthesisId 确定性", synthOk.candidates[0].synthesisId === synthesisIdOf("P-1", ["bridge-01"], synthOk.candidates[0].proposition));
+  const synthIssues = parseSynthesisCandidates(
+    JSON.stringify({
+      pair_id: "P-1",
+      candidates: [
+        rawCand({ bridge_theme_ids: ["bridge-99"] }), // 引用不存在主题
+        rawCand({ proposition: "Duplicate proposition text one." }),
+        rawCand({ proposition: "Duplicate proposition text one.", bridge_theme_ids: ["bridge-01"] }), // 重复命题
+        rawCand({ contribution_b: { knowledge_point_ids: ["K7"], contribution: "dangling" } }), // B 侧悬空
+      ],
+    }),
+    pair1,
+    assess1,
+    b1,
+    b2
+  );
+  check("Stage4 解析：无主题/悬空贡献候选被剔除并留档 raw", synthIssues.candidates.length === 1 && synthIssues.dropped.length === 3 && synthIssues.dropped.every((d) => d.raw), JSON.stringify({ c: synthIssues.candidates.length, d: synthIssues.dropped.length }));
+
+  // ---- parseSynthesisVerdicts（Stage 5 校验器 + 硬性条件） ----
+  const cand1 = synthOk.candidates[0];
+  const mkVerdict = (id, over = {}) => ({
+    synthesis_id: id,
+    verdict: "qualified",
+    dimension_results: {
+      scientific_correctness: "pass",
+      evidence_both_chunks: "pass",
+      genuine_integration: "pass",
+      scientific_value: "pass",
+      proposition_quality: "pass",
+      non_duplication: "pass",
+      scope_limitations: "pass",
+    },
+    fail_reasons: [],
+    revision_suggestions: [],
+    judge_reason: "sound",
+    confidence: "high",
+    ...over,
+  });
+  const dimsFail = { dimension_results: { scientific_correctness: "pass", evidence_both_chunks: "fail", genuine_integration: "pass", scientific_value: "pass", proposition_quality: "pass", non_duplication: "pass", scope_limitations: "pass" } };
+  const v1 = parseSynthesisVerdicts(JSON.stringify({ synthesis_verdicts: [mkVerdict(cand1.synthesisId, dimsFail)] }), [cand1]);
+  check("Stage5 硬条件：qualified + 硬维度 fail → 强制 reject", v1.verdicts[0].verdict === "reject" && v1.verdicts[0].verdictOriginal === "qualified" && v1.verdicts[0].failReasons.length === 0 && v1.issues.length >= 1);
+  const dimsUncertain = { dimension_results: { scientific_correctness: "pass", evidence_both_chunks: "uncertain", genuine_integration: "pass", scientific_value: "pass", proposition_quality: "pass", non_duplication: "pass", scope_limitations: "pass" } };
+  const v2 = parseSynthesisVerdicts(JSON.stringify({ synthesis_verdicts: [mkVerdict(cand1.synthesisId, dimsUncertain)] }), [cand1]);
+  check("Stage5 硬条件：核心维度 uncertain → 保守降级 uncertain", v2.verdicts[0].verdict === "uncertain");
+  const v3 = parseSynthesisVerdicts(JSON.stringify({ synthesis_verdicts: [mkVerdict(cand1.synthesisId, { verdict: "revise", revision_suggestions: [] })] }), [cand1]);
+  check("Stage5：revise 无具体建议 → 无法修订按 reject", v3.verdicts[0].verdict === "reject");
+  const v4 = parseSynthesisVerdicts(JSON.stringify({ synthesis_verdicts: [mkVerdict("SYN-unknown")] }), [cand1]);
+  check("Stage5：未知 id 忽略 + 漏判候选按 uncertain 保留", v4.verdicts.length === 1 && v4.verdicts[0].synthesisId === cand1.synthesisId && v4.verdicts[0].verdict === "uncertain" && v4.issues.length === 2);
+
+  // ---- parseRevision（单轮修订校验器） ----
+  const revOk = parseRevision(
+    JSON.stringify({ synthesis_id: cand1.synthesisId, abandoned: false, candidate: rawCand({ proposition: "Revised: joint wave-energy control on transport, valid where wave energy exceeds suspension threshold in both chunks." }) }),
+    cand1,
+    pair1,
+    b1,
+    b2
+  );
+  check("修订解析：命题更新且 revisionOf 指向原版", !revOk.error && !revOk.abandoned && revOk.candidate.proposition.startsWith("Revised:") && revOk.candidate.revisionOf === cand1.synthesisId);
+  const revAbandon = parseRevision(JSON.stringify({ synthesis_id: cand1.synthesisId, abandoned: true, reason: "cannot satisfy without inventing facts" }), cand1, pair1, b1, b2);
+  check("修订解析：模型可放弃修订（防编造）", revAbandon.abandoned === true && revAbandon.reason.includes("inventing"));
+
+  // ---- 产物落盘 / 续跑读取 / 人工审阅 ----
+  const outDir = path.join(dir, "bookD-kg");
+  const assessment = assess1;
+  const candidateFinal = revOk.candidate;
+  const verdictFinal = { synthesisId: candidateFinal.synthesisId, pairId: "P-1", verdict: "qualified", verdictOriginal: "revise", revisionRound: 1, dimensionResults: dimsFail.dimension_results, failReasons: [], revisionSuggestions: [], judgeReason: "revised ok", confidence: "medium" };
+  const run = {
+    runName: "bookD",
+    mode: "within-document",
+    outDir,
+    inputs: [{ inputPath: kFile, stem: "bookD" }],
+    pairFilter: { lowestSimilarity: 3 },
+    stage1: { path: retFile, manifest: null, statistics: null, totalPairs: 3 },
+    selectedPairs: [pair1],
+    assessments: [assessment],
+    candidates: [candidateFinal],
+    verdicts: [verdictFinal],
+    qualified: [candidateFinal],
+    rejectedReasons: [
+      { kind: "candidate_dropped", pairId: "P-1", stage: "synthesis_parse", reason: "B 侧贡献无可追溯知识点", rawCandidate: { proposition: "bad one" } },
+      { kind: "budget_exceeded", pairId: "P-2", reason: "token 预算耗尽" },
+    ],
+    stats: {
+      pairsInput: 3, pairsSkippedNoBundle: 0, pairsAssessed: 1, pairsAssessCacheHit: 0, pairsAssessFailed: 0,
+      pairsRetained: 1, pairsRejected: 0, pairsUncertain: 0, pairsBatchedInventory: 0, themesFound: 1, pairsWithTheme: 1,
+      themesByType: { shared_variable: 1 }, candidatesGenerated: 1, pairsWithCandidates: 1, pairsWithZeroCandidates: 0,
+      candidatesSynthCacheHit: 0, verdictsQualified: 1, verdictsRevisedThen: 1, verdictsRejected: 0, verdictsUncertain: 0,
+      verdictCacheHit: 0, revisionsAttempted: 1, revisionsCacheHit: 0, judgeModelFallback: false,
+    },
+    perPairCoverage: [{ pairId: "P-1", coverage: smallPlan.coverage }],
+    tokens: newTokenStats(),
+    durationSec: 1,
+    reviewState: {},
+    startedAt: new Date().toISOString(),
+    strategyVersion: SYNTH_STRATEGY_VERSION,
+    settings: { crossChunk: {} },
+    data,
+  };
+  const written = writeCrossChunkOutputs(run, { log: () => {} });
+  const ccPaths = crossChunkOutputPaths(outDir);
+  check("产物：写入 cross-chunk-synthesis/ 子目录 11 文件", written.length === 11 && written.every((f) => f.startsWith(ccPaths.base)) && fs.existsSync(ccPaths.qualified) && fs.existsSync(ccPaths.audit));
+  const qualifiedRows = readJsonlLocal(ccPaths.qualified);
+  check("产物：qualified 行完整可追溯（pair/chunk/贡献/判定）", qualifiedRows.length === 1 && qualifiedRows[0].chunkPair.chunkA.chunkId === "chunk-001" && qualifiedRows[0].contributionA.knowledgePoints[0].localId === "K1" && qualifiedRows[0].qualification.verdict === "qualified" && qualifiedRows[0].reviewStatus === "pending");
+  const rejectedRows = readJsonlLocal(ccPaths.rejected);
+  check("产物：解析层剔除记录进入 rejected-synthesis（含 raw 原文）", rejectedRows.some((r) => r.verdict === "dropped_at_parse" && r.rawCandidate && r.rawCandidate.proposition === "bad one"));
+  const statsOut = JSON.parse(fs.readFileSync(ccPaths.statistics, "utf8"));
+  check("统计：四类对象分节（stage2Analysis/stage3Screening/bridgeThemes/stage4Synthesis/stage5Qualification）", ["stage2Analysis", "stage3Screening", "bridgeThemes", "stage4Synthesis", "stage5Qualification"].every((k) => statsOut[k] != null) && statsOut.stage5Qualification.judgeModelFallback === false);
+  const auditText = fs.readFileSync(ccPaths.audit, "utf8");
+  check("审计：逐对链条 + 合格知识点 + 剔除记录三节", auditText.includes("一、逐对链条") && auditText.includes("二、合格综合知识点") && auditText.includes("三、剔除与跳过记录") && auditText.includes("P-1"));
+  check("审计：逐对先列输入基本信息（整体概括 + 全部单独知识点 + 数学目标）再给配对判断", auditText.includes("输入的基本信息") && auditText.includes("配对判断") && auditText.includes("单独知识点（2 条）") && auditText.includes("数学目标（1 条）") && auditText.includes("Chunk A（bookD") && auditText.includes("Holistic 1"));
+  const prev = loadPreviousCrossChunk(outDir);
+  check("续跑：loadPreviousCrossChunk 读回 + reviewState", prev.assessments.length === 1 && prev.candidates.length === 1 && prev.verdicts.length === 1 && prev.reviewState && typeof prev.reviewState === "object");
+
+  // 人工审阅（kind=synthesis）：outDir 传根目录或子目录都要可用
+  const rv = applyManualReview({ outDir, runName: "bookD", kind: "synthesis", id: candidateFinal.synthesisId, action: "accept", note: "selftest" });
+  check("审阅：synthesis 接受写回 qualified-knowledge.jsonl", rv.ok && readJsonlLocal(ccPaths.qualified)[0].reviewStatus === "manual_accepted" && readJsonlLocal(ccPaths.qualified)[0].manualReview.note === "selftest");
+  const rvBase = applyManualReview({ outDir: ccPaths.base, runName: "", kind: "synthesis", id: candidateFinal.synthesisId, action: "mark_pending", note: "" });
+  check("审阅：outDir 传 cross-chunk-synthesis/ 子目录同样可用", rvBase.ok && readJsonlLocal(ccPaths.qualified)[0].reviewStatus === "manual_pending");
+  const sum = reviewSummary(outDir, "", "synthesis");
+  check("审阅：reviewSummary（synthesis）计数", sum.total === 1 && sum.counts.mark_pending === 1);
+  const badKind = applyManualReview({ outDir, runName: "bookD", kind: "node", id: "x", action: "accept", note: "" });
+  check("审阅：非法 kind 拒绝", !badKind.ok);
+
+  // applyCrossChunkReviewState：重跑后审阅状态重新应用
+  const reRows = applyCrossChunkReviewState([structuredClone(qualifiedRows[0])], { [`synthesis:${candidateFinal.synthesisId}`]: { action: "reject", note: "", at: "t" } });
+  check("审阅：applyCrossChunkReviewState 重放", reRows[0].reviewStatus === "manual_rejected");
+
+  function readJsonlLocal(file) {
+    const rows = [];
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const s = line.trim();
+      if (s) rows.push(JSON.parse(s));
+    }
+    return rows;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -773,6 +1107,7 @@ try {
   testOutputsAndRegression();
   testMergedCaches();
   testChunkPairing();
+  testCrossChunkSynthesis();
   testRealSamples();
 } catch (e) {
   failed++;

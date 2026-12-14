@@ -72,6 +72,135 @@ function stageReply(prompt) {
       }),
     };
   }
+  // ---- 跨 chunk 关系分析 + 二次筛选（Stage 2+3）----
+  if (prompt.includes("Cross-Chunk Relationship Analyst and Screener")) {
+    const payload = extractJsonBlock(prompt, "## Chunk Pair") || {};
+    if (String(payload.pair_id) === "P-REJ") {
+      return { pair_id: "P-REJ", decision: "reject", connection_themes: [], reason: "only topical similarity", rejection_reasons: ["only topical similarity between summaries"] };
+    }
+    const idA = (payload.chunk_a && payload.chunk_a.knowledge_points && payload.chunk_a.knowledge_points[0] && payload.chunk_a.knowledge_points[0].id) || "K1";
+    const idB = (payload.chunk_b && payload.chunk_b.knowledge_points && payload.chunk_b.knowledge_points[0] && payload.chunk_b.knowledge_points[0].id) || "K1";
+    return {
+      pair_id: payload.pair_id,
+      decision: "retain",
+      connection_themes: [
+        {
+          theme_id: "bridge-01",
+          bridge_type: "shared_variable",
+          description: `Wave energy controls sediment transport in both ${payload.chunk_a && payload.chunk_a.chunk_id} and ${payload.chunk_b && payload.chunk_b.chunk_id}.`,
+          mechanistic_bridge: "Identical wave-energy variable driving transport in both chunks.",
+          knowledge_points_a: [idA],
+          knowledge_points_b: [idB],
+          shared_variables: [{ name: "wave_energy", meaning_in_a: "driver of transport", meaning_in_b: "same physical quantity", relationship: "identical quantity, coupled fluxes" }],
+          evidence_a: [],
+          evidence_b: [],
+          evidence_type: "derived",
+          integration_value: "high",
+          confidence: "medium",
+          limitations: [],
+        },
+      ],
+      reason: "genuine shared-variable bridge",
+      rejection_reasons: [],
+    };
+  }
+  // ---- 跨 chunk 综合知识点生成（Stage 4）----
+  if (prompt.includes("Cross-Chunk Integrated Knowledge Synthesizer")) {
+    const themes = extractJsonBlock(prompt, "## Validated Bridge Themes") || {};
+    const theme = (themes.themes || [])[0] || {};
+    const a = (theme.knowledge_points_a || [])[0] || { id: "K1" };
+    const b = (theme.knowledge_points_b || [])[0] || { id: "K1" };
+    const candidates = [
+      {
+        bridge_theme_ids: [theme.theme_id || "bridge-01"],
+        proposition: `Integrated wave-energy control: combining ${a.id} and ${b.id} shows transport capacity is jointly set by wave energy and suspension thresholds.`,
+        knowledge_type: "mechanism",
+        integrated_focus: "cross-chunk transport scaling",
+        contribution_a: { knowledge_point_ids: [a.id], contribution: "A supplies wave-energy control of transport.", evidence: [] },
+        contribution_b: { knowledge_point_ids: [b.id], contribution: "B supplies the suspension threshold condition.", evidence: [] },
+        integration_mechanism: "Wave energy sets capacity; threshold gates occurrence in both settings.",
+        inference_steps: ["wave energy controls transport (A)", "threshold applies in both settings (B)", "joint control follows"],
+        quantitative_relations: [],
+        assumptions: [],
+        limitations: ["nearshore only"],
+        synthesis_basis: "derived",
+      },
+    ];
+    // 第一个保留对额外产出一个 BAD 候选（拼接式，Stage 5 应拒绝）
+    if (themes.pair_id === "P-KEEP1") {
+      candidates.push({
+        bridge_theme_ids: [theme.theme_id || "bridge-01"],
+        proposition: `BAD concatenation: ${a.id} states sediment transport, whereas ${b.id} also states sediment transport.`,
+        knowledge_type: "other",
+        integrated_focus: "none",
+        contribution_a: { knowledge_point_ids: [a.id], contribution: "A's statement.", evidence: [] },
+        contribution_b: { knowledge_point_ids: [b.id], contribution: "B's statement.", evidence: [] },
+        integration_mechanism: "joined by whereas",
+        inference_steps: [],
+        quantitative_relations: [],
+        assumptions: [],
+        limitations: [],
+        synthesis_basis: "derived",
+      });
+    }
+    return { pair_id: themes.pair_id, candidates };
+  }
+  // ---- 综合知识点质量验证（Stage 5 judge）----
+  if (prompt.includes("Integrated Knowledge Qualification Judge")) {
+    const payload = extractJsonBlock(prompt, "## Candidates to Audit") || {};
+    const allPass = Object.fromEntries(["scientific_correctness", "evidence_both_chunks", "genuine_integration", "scientific_value", "proposition_quality", "non_duplication", "scope_limitations"].map((d) => [d, "pass"]));
+    return {
+      synthesis_verdicts: (payload.candidates || []).map((c) => {
+        const prop = String(c.proposition || "");
+        if (prop.startsWith("Revised:")) {
+          return { synthesis_id: c.synthesis_id, verdict: "qualified", dimension_results: allPass, fail_reasons: [], revision_suggestions: [], judge_reason: "revision addressed the issues", confidence: "high" };
+        }
+        if (prop.includes("BAD")) {
+          return {
+            synthesis_id: c.synthesis_id,
+            verdict: "reject",
+            dimension_results: { ...allPass, genuine_integration: "fail", scientific_value: "fail" },
+            fail_reasons: ["mere concatenation joined by whereas", "no independent integrated value"],
+            revision_suggestions: [],
+            judge_reason: "concatenation of two propositions",
+            confidence: "high",
+          };
+        }
+        return {
+          synthesis_id: c.synthesis_id,
+          verdict: "revise",
+          dimension_results: { ...allPass, proposition_quality: "fail", scope_limitations: "fail" },
+          fail_reasons: [],
+          revision_suggestions: ["State the applicable scale and conditions explicitly", "Make the proposition one unified statement"],
+          judge_reason: "core integration sound; proposition needs scope",
+          confidence: "medium",
+        };
+      }),
+    };
+  }
+  // ---- 综合知识点单轮修订（Stage 5 revise）----
+  if (prompt.includes("Cross-Chunk Integrated Knowledge Reviser")) {
+    const payload = extractJsonBlock(prompt, "## Candidate and Judge Feedback") || {};
+    const orig = payload.original_candidate || {};
+    return {
+      synthesis_id: payload.synthesis_id,
+      abandoned: false,
+      candidate: {
+        bridge_theme_ids: orig.bridge_theme_ids || ["bridge-01"],
+        proposition: `Revised: ${String(orig.proposition || "").replace(/^Integrated /, "")} This unified statement holds where wave energy exceeds the suspension threshold (nearshore scale).`,
+        knowledge_type: orig.knowledge_type || "mechanism",
+        integrated_focus: orig.integrated_focus || "",
+        contribution_a: orig.contribution_a || {},
+        contribution_b: orig.contribution_b || {},
+        integration_mechanism: orig.integration_mechanism || "",
+        inference_steps: orig.inference_steps || [],
+        quantitative_relations: [],
+        assumptions: [],
+        limitations: ["nearshore only"],
+        synthesis_basis: "derived",
+      },
+    };
+  }
   // ---- 成对关系验证 ----
   if (prompt.includes("Pairwise Scientific Relationship Validation Expert")) {
     if (pairValidationFail) return "NOT_JSON_GARBAGE";
@@ -332,7 +461,7 @@ async function main() {
     check("场景1：组结构合法（10 枚举之一）", groups1.filter((g) => g.decision === "accepted").every((g) => ["causal_chain", "mechanistic_chain", "convergent_process", "divergent_process", "coupled_processes", "feedback_loop", "mathematical_derivation_chain", "system_level_integration", "cross_document_bridge", "other"].includes(g.groupStructure)));
     check("场景1：scopeLevel 维度存在", relations1.every((r) => [1, 2, 3].includes(r.scopeLevel)));
     check("场景1：审计/审阅报告内容", fs.readFileSync(path.join(outDir1, "audit.md"), "utf8").includes("为何被抽中") && fs.readFileSync(path.join(outDir1, "review.md"), "utf8").includes("9. 待复核与低置信度项目"));
-    check("场景1：meta 记录 promptMd5 与策略版本", meta1.promptMd5 && Object.keys(meta1.promptMd5).length === 5 && meta1.sampling.strategyVersion);
+    check("场景1：meta 记录 promptMd5 与策略版本", meta1.promptMd5 && Object.keys(meta1.promptMd5).length === 9 && meta1.sampling.strategyVersion);
     check("场景1：token 统计非零且分阶段", statistics1.tokens.totalTokens > 0 && Object.keys(statistics1.tokens.byStage).length >= 3, JSON.stringify(Object.keys(statistics1.tokens.byStage)));
     check("场景1：停止原因如实记录", typeof statistics1.stopReason === "string" && statistics1.stopReason.length > 0);
     check("场景1：result 摘要", result1.counts.validated === relations1.length && result1.files.length >= 9);
@@ -469,6 +598,83 @@ async function main() {
     const acStats = writeChunkPairOutputs(overall7, { log: () => {} }).statistics;
     check("场景6：相同源 chunk 组合被跳过并留档", acStats.combos[0].pools.duplicatesSkipped === 1, String(acStats.combos[0].pools.duplicatesSkipped));
     check("场景6：候选数扣除重复（24-1=23）", acStats.totals.candidates === 23, String(acStats.totals.candidates));
+
+    // ============ 场景 7：跨 chunk 综合知识点发现（Stage 2–5，mock LLM）============
+    console.log("⑦ 跨 chunk 综合发现（Stage 2–5，mock LLM）");
+    const dir7 = tmpDir();
+    const rowsD = [1, 2, 3].map((c) =>
+      knowledgeRow({ documentId: "bookD", chunkIndex: c, chapter: `Chapter ${c}`, knowledge: [1, 2].map((i) => kp(i)) })
+    );
+    const inputD = path.join(dir7, "bookD-knowledge.jsonl");
+    fs.writeFileSync(inputD, rowsD.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    const retainedFile = path.join(dir7, "retained-pairs.jsonl");
+    fs.writeFileSync(
+      retainedFile,
+      [
+        { pairId: "P-KEEP1", documentA: "bookD", documentB: "bookD", chunkA: "chunk-001", chunkB: "chunk-002", chunkAIndex: 1, chunkBIndex: 2, similarity: 0.5, connectionBasis: ["shared_process"], reason: "mock stage1" },
+        { pairId: "P-KEEP2", documentA: "bookD", documentB: "bookD", chunkA: "chunk-002", chunkB: "chunk-003", chunkAIndex: 2, chunkBIndex: 3, similarity: 0.2, connectionBasis: ["complementary_focus"], reason: "mock stage1" },
+        { pairId: "P-REJ", documentA: "bookD", documentB: "bookD", chunkA: "chunk-001", chunkB: "chunk-003", chunkAIndex: 1, chunkBIndex: 3, similarity: 0.05, connectionBasis: ["other"], reason: "mock stage1" },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8"
+    );
+    const { runCrossChunkSynthesis } = require("../server/cross-chunk-pipeline");
+    const settings7 = sanitizeSettings(baseSettings(endpoint));
+    const outDir7 = path.join(dir7, "bookD-kg");
+    const result7 = await runCrossChunkSynthesis({
+      inputs: [{ inputPath: inputD, stem: "bookD", chunksPath: "", chunkKnowledgePath: "" }],
+      mode: "within-document",
+      outDir: outDir7,
+      runName: "bookD",
+      stage1Path: retainedFile,
+      pairFilter: {},
+      settings: settings7,
+      force: false,
+      log: () => {},
+    });
+    const cc7 = path.join(outDir7, "cross-chunk-synthesis");
+    const ccFiles = ["chunk-pair-assessments.jsonl", "synthesis-candidates.jsonl", "synthesis-verdicts.jsonl", "qualified-knowledge.jsonl", "rejected-synthesis.jsonl", "statistics.json", "audit.md", "review.md", "manifest.json", "meta.json", "review-state.json"];
+    check("场景7：11 类产物齐全且在 cross-chunk-synthesis/ 子目录", ccFiles.every((f) => fs.existsSync(path.join(cc7, f))), ccFiles.filter((f) => !fs.existsSync(path.join(cc7, f))).join(","));
+    check("场景7：二次筛选 retain 2 / reject 1", result7.counts.pairsRetained === 2 && result7.counts.pairsRejected === 1 && result7.counts.pairsProcessed === 3, JSON.stringify(result7.counts));
+    check("场景7：候选 3（KEEP1 两个 + KEEP2 一个）", result7.counts.candidates === 3, String(result7.counts.candidates));
+    check("场景7：Stage 5 合格 2 / 拒绝 1（BAD 拼接候选被拒）", result7.counts.qualified === 2 && result7.counts.rejected === 1, JSON.stringify({ q: result7.counts.qualified, r: result7.counts.rejected }));
+    check("场景7：修订重审 2（revise → 单轮修订 → qualified）", result7.counts.revisedThen === 2, String(result7.counts.revisedThen));
+    const qualified7 = readJsonl(path.join(cc7, "qualified-knowledge.jsonl"));
+    check("场景7：qualified 行可追溯（pair/双侧 K 节点/判定/修订标记）", qualified7.length === 2 && qualified7.every((q) => q.chunkPair && q.chunkPair.chunkA.chunkId === "chunk-001" || q.chunkPair.chunkB.chunkId && q.contributionA.knowledgePoints.length >= 1 && q.contributionB.knowledgePoints.length >= 1 && q.qualification.verdict === "qualified" && q.revisionRound === 1 && q.proposition.startsWith("Revised:")));
+    const rejected7 = readJsonl(path.join(cc7, "rejected-synthesis.jsonl"));
+    check("场景7：被拒候选结构化留档（拼接原因）", rejected7.some((r) => r.verdict === "reject" && (r.failReasons || []).some((x) => String(x).includes("concatenation"))));
+    const assess7 = readJsonl(path.join(cc7, "chunk-pair-assessments.jsonl"));
+    check("场景7：assessment 全量留档（含 reject 对与拒绝原因）", assess7.length === 3 && assess7.some((a) => a.decision === "reject" && (a.rejectionReasons || []).length > 0) && assess7.every((a) => Array.isArray(a.connectionThemes)));
+    const stats7 = JSON.parse(fs.readFileSync(path.join(cc7, "statistics.json"), "utf8"));
+    check("场景7：统计四类对象分节", ["stage2Analysis", "stage3Screening", "bridgeThemes", "stage4Synthesis", "stage5Qualification"].every((k) => stats7[k] != null) && stats7.bridgeThemes.total === 2 && stats7.stage5Qualification.revisionsAttempted === 2);
+    const audit7 = fs.readFileSync(path.join(cc7, "audit.md"), "utf8");
+    check("场景7：audit 三节 + 拒绝候选原因", audit7.includes("一、逐对链条") && audit7.includes("二、合格综合知识点") && audit7.includes("三、剔除与跳过记录") && audit7.includes("concatenation"));
+    check("场景7：meta 记录 Stage 2–5 策略版本与 promptMd5（9 条）", JSON.parse(fs.readFileSync(path.join(cc7, "meta.json"), "utf8")).strategyVersion === "cross-chunk-synthesis-v1" && Object.keys(JSON.parse(fs.readFileSync(path.join(cc7, "meta.json"), "utf8")).promptMd5).length === 9);
+
+    // 断点续跑：同输入同 Stage1 重跑 → 内容寻址缓存全命中，零 LLM 调用
+    const result7b = await runCrossChunkSynthesis({
+      inputs: [{ inputPath: inputD, stem: "bookD", chunksPath: "", chunkKnowledgePath: "" }],
+      mode: "within-document",
+      outDir: outDir7,
+      runName: "bookD",
+      stage1Path: retainedFile,
+      pairFilter: {},
+      settings: settings7,
+      force: false,
+      log: () => {},
+    });
+    check("场景7：重跑全缓存命中（零 LLM 调用）", result7b.tokens.calls === 0, String(result7b.tokens.calls));
+    check("场景7：重跑结果一致", result7b.counts.qualified === 2 && result7b.counts.rejected === 1 && result7b.counts.candidates === 3);
+    // 人工审阅（kind=synthesis）写回 + 重跑保留
+    const firstQ = qualified7[0];
+    const rv7 = require("../server/reviewops").applyManualReview({ outDir: outDir7, runName: "bookD", kind: "synthesis", id: firstQ.synthesisId, action: "accept", note: "e2e ok" });
+    check("场景7：synthesis 人工审阅写回", rv7.ok && readJsonl(path.join(cc7, "qualified-knowledge.jsonl")).find((r) => r.synthesisId === firstQ.synthesisId).reviewStatus === "manual_accepted");
+    await runCrossChunkSynthesis({ inputs: [{ inputPath: inputD, stem: "bookD", chunksPath: "", chunkKnowledgePath: "" }], mode: "within-document", outDir: outDir7, runName: "bookD", stage1Path: retainedFile, pairFilter: {}, settings: settings7, force: false, log: () => {} });
+    check("场景7：重跑保留人工审阅", readJsonl(path.join(cc7, "qualified-knowledge.jsonl")).find((r) => r.synthesisId === firstQ.synthesisId).manualReview.action === "accept");
+    // pair 过滤：只跑 lowest 1（P-REJ 相似度最低）
+    const result7c = await runCrossChunkSynthesis({ inputs: [{ inputPath: inputD, stem: "bookD", chunksPath: "", chunkKnowledgePath: "" }], mode: "within-document", outDir: path.join(dir7, "bookD-low-kg"), runName: "bookD-low", stage1Path: retainedFile, pairFilter: { lowestSimilarity: 1 }, settings: settings7, force: false, log: () => {} });
+    check("场景7：pair 过滤 lowest 1 → 只处理最低相似度对", result7c.counts.pairsProcessed === 1 && result7c.counts.pairsRejected === 1 && result7c.counts.candidates === 0, JSON.stringify(result7c.counts));
 
   } finally {
     mock.close();

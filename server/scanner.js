@@ -63,6 +63,48 @@ function findChunksForKnowledge(knowledgePath) {
   return "";
 }
 
+/** 为 -knowledge.jsonl 寻找配对的 -chunk-knowledge.jsonl（整体知识概括） */
+function findChunkKnowledgeForKnowledge(knowledgePath) {
+  const dir = path.dirname(knowledgePath);
+  const stem = knowledgeStem(knowledgePath);
+  const candidates = [
+    path.join(dir, stem + CHUNK_KNOWLEDGE_SUFFIX),
+    path.join(dir, stem + "-chunks", stem + CHUNK_KNOWLEDGE_SUFFIX),
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.statSync(c).isFile()) return c;
+    } catch {
+      /* 不存在 */
+    }
+  }
+  return "";
+}
+
+/** 跨 chunk 综合知识点发现产物路径（Stage 2–5）：独立子目录 cross-chunk-synthesis/，
+ *  与旧 relations/groups 产物（根目录）和阶段 A（chunk-pairing/）并存，互不覆盖、互不改义 */
+function crossChunkOutputPaths(outDir) {
+  const base = path.join(outDir, "cross-chunk-synthesis");
+  const join = (name) => path.join(base, name);
+  return {
+    base,
+    manifest: join("manifest.json"),
+    meta: join("meta.json"),
+    assessments: join("chunk-pair-assessments.jsonl"),
+    candidates: join("synthesis-candidates.jsonl"),
+    verdicts: join("synthesis-verdicts.jsonl"),
+    qualified: join("qualified-knowledge.jsonl"),
+    rejected: join("rejected-synthesis.jsonl"),
+    statistics: join("statistics.json"),
+    audit: join("audit.md"),
+    review: join("review.md"),
+    reviewState: join("review-state.json"),
+    partsDir: join("parts"),
+    cacheDir: join("cache"),
+    screeningDir: join("chunk-pairing"),
+  };
+}
+
 /**
  * 递归扫描 root（含 root 自身）：收集所有 -knowledge.jsonl（排除 -q-knowledge.jsonl）。
  * 每个文件一条任务：输入 = -knowledge.jsonl，默认输出 = <root>/<stem>-kg/。
@@ -173,7 +215,9 @@ module.exports = {
   knowledgeStem,
   chunkKnowledgeStem,
   findChunksForKnowledge,
+  findChunkKnowledgeForKnowledge,
   scanRoot,
   scanFiles,
   outputPaths,
+  crossChunkOutputPaths,
 };

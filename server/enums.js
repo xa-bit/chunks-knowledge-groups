@@ -62,6 +62,45 @@ const STRUCTURE_LEVELS = ["pair", "multi"];
 /** 抽样通道 */
 const SAMPLING_CHANNELS = ["uniform_random", "anchor_guided", "diversity", "carried_over"];
 
+// ---------------------------------------------------------------------------
+// 跨 chunk 综合知识点发现（阶段 2–5 主流程）
+// ---------------------------------------------------------------------------
+
+/** Stage 2/3：chunk 对二次判定（区别于阶段 A 的 retain/reject/uncertain 初筛语义） */
+const PAIR_ASSESSMENT_DECISIONS = ["retain", "reject", "uncertain"];
+
+/** Stage 2 桥接主题类型（升级指南 §4.2 A–G；structural/方法联系与物理因果分开） */
+const BRIDGE_THEME_TYPES = [
+  "shared_variable",
+  "shared_process",
+  "common_driver",
+  "driver_response",
+  "complementary_focus",
+  "methodological_connection",
+  "constraint_parameter",
+  "other",
+];
+
+/** Stage 2 主题 / Stage 4 候选的证据推导等级（沿用项目证据严格性；explicit 需逐字验证） */
+const SYNTH_EVIDENCE_LEVELS = ["explicit", "derived", "hypothesis"];
+
+/** Stage 5 质量验证判定（生成模型不得自证合格） */
+const SYNTH_VERDICTS = ["qualified", "revise", "reject", "uncertain"];
+
+/** Stage 5 审核维度（硬性条件见 cross-chunk-pipeline.js parseSynthesisVerdicts） */
+const SYNTH_CHECK_DIMS = [
+  "scientific_correctness",
+  "evidence_both_chunks",
+  "genuine_integration",
+  "scientific_value",
+  "proposition_quality",
+  "non_duplication",
+  "scope_limitations",
+];
+
+/** 跨 chunk 综合知识点发现策略版本（进缓存键与产物 schema；改动策略须升版本） */
+const SYNTH_STRATEGY_VERSION = "cross-chunk-synthesis-v1";
+
 module.exports = {
   PAIR_DECISIONS,
   PAIR_RELATION_TYPES,
@@ -73,4 +112,10 @@ module.exports = {
   SCOPE_LEVELS,
   STRUCTURE_LEVELS,
   SAMPLING_CHANNELS,
+  PAIR_ASSESSMENT_DECISIONS,
+  BRIDGE_THEME_TYPES,
+  SYNTH_EVIDENCE_LEVELS,
+  SYNTH_VERDICTS,
+  SYNTH_CHECK_DIMS,
+  SYNTH_STRATEGY_VERSION,
 };

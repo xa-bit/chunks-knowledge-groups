@@ -14,9 +14,11 @@ const path = require("path");
 const { spawn } = require("child_process");
 
 const { MODEL_PROVIDERS, loadState, saveState, sanitizeSettings } = require("./state");
-const { scanRoot, scanFiles, isKnowledgeFile, knowledgeStem, isChunkKnowledgeFile, chunkKnowledgeStem, findChunksForKnowledge, outputPaths } = require("./scanner");
+const { scanRoot, scanFiles, isKnowledgeFile, knowledgeStem, isChunkKnowledgeFile, chunkKnowledgeStem, findChunksForKnowledge, findChunkKnowledgeForKnowledge, outputPaths, crossChunkOutputPaths } = require("./scanner");
 const { previewPopulation, runKnowledgeGroups, defaultRunName } = require("./pipeline");
 const { runChunkPairing, defaultChunkPairingRunName } = require("./chunk-pairing");
+const { runCrossChunkSynthesis } = require("./cross-chunk-pipeline");
+const { loadStage1RetainedPairs, selectStage1Pairs, loadChunkBundles } = require("./chunk-bundle");
 const { defaultKgOutDir } = require("./outdirs");
 const { readJsonlRecords } = require("./cachestore");
 const { writeChunkPairOutputs } = require("./chunk-pair-outputs");
@@ -115,7 +117,13 @@ function normalizeInputs(files) {
     if (!isKnowledgeFile(inputPath)) continue;
     const stem = String(f && f.stem || "") || knowledgeStem(inputPath);
     const chunksPath = f && f.chunksPath !== undefined ? String(f.chunksPath || "") : findChunksForKnowledge(inputPath);
-    out.push({ inputPath, stem, chunksPath: chunksPath && fs.existsSync(chunksPath) ? chunksPath : "" });
+    const chunkKnowledgePath = f && f.chunkKnowledgePath !== undefined ? String(f.chunkKnowledgePath || "") : findChunkKnowledgeForKnowledge(inputPath);
+    out.push({
+      inputPath,
+      stem,
+      chunksPath: chunksPath && fs.existsSync(chunksPath) ? chunksPath : "",
+      chunkKnowledgePath: chunkKnowledgePath && fs.existsSync(chunkKnowledgePath) ? chunkKnowledgePath : "",
+    });
   }
   return out;
 }
@@ -127,11 +135,13 @@ function normalizeInputs(files) {
 function startProcess(body, res) {
   if (busy) return fail(res, 409, "已有任务在运行（先停止或等待完成）");
   const mode = body.mode === "cross-document" ? "cross-document" : "within-document";
+  const isCrossChunk = body.crossChunk === true;
   const inputs = normalizeInputs(body.files);
   const isStageA = inputs.length && isChunkKnowledgeFile(inputs[0].inputPath);
   if (!inputs.length) return fail(res, 400, "请提供 -knowledge.jsonl（阶段 B）或 -chunk-knowledge.jsonl（阶段 A）输入");
   const inputLabel = isStageA ? "-chunk-knowledge.jsonl" : "-knowledge.jsonl";
   if (inputs.some((i) => isChunkKnowledgeFile(i.inputPath) !== isStageA)) return fail(res, 400, "一次运行不能混用阶段 A（-chunk-knowledge.jsonl）与阶段 B（-knowledge.jsonl）输入");
+  if (isCrossChunk && isStageA) return fail(res, 400, "跨 chunk 综合发现（Stage 2–5）输入是 -knowledge.jsonl + Stage 1 保留对，不是 -chunk-knowledge.jsonl");
   if (mode === "within-document" && inputs.length !== 1) return fail(res, 400, `教材内模式每次只接受一份 ${inputLabel}`);
   if (mode === "cross-document" && inputs.length < 2) return fail(res, 400, `教材间模式至少需要两份 ${inputLabel}`);
 
@@ -146,10 +156,24 @@ function startProcess(body, res) {
 
   const runName = String(body.runName || "").trim() || (isStageA ? defaultChunkPairingRunName(inputs, mode) : defaultRunName(inputs, mode));
   // 统一目录约定：教材内 → <教材文件夹>/chunks-knowledge-groups/；教材间 → cross book/chunks-knowledge-groups/<A__B>/；
-  // pairing 过程量在其下 chunk-pairing/ 子文件夹
+  // pairing 过程量在其下 chunk-pairing/ 子文件夹；Stage 2–5 综合发现在其下 cross-chunk-synthesis/ 子文件夹
   const outDir = String(body.outDir || "").trim() || defaultKgOutDir(inputs, mode, isStageA ? "chunk-pairing" : undefined);
+  // 跨 chunk 综合发现：Stage 1 保留对缺省 = 项目文件夹下 chunk-pairing/
+  let stage1Path = String(body.stage1Path || "").trim();
+  if (isCrossChunk) {
+    if (!stage1Path) stage1Path = path.join(outDir, "chunk-pairing");
+    const stage1Check = loadStage1RetainedPairs(stage1Path);
+    if (stage1Check.error) return fail(res, 400, stage1Check.error);
+  }
+  const pairFilter = {};
+  if (Array.isArray(body.pairIds) && body.pairIds.length) pairFilter.pairIds = body.pairIds.map(String);
+  if (Array.isArray(body.chunkPairs) && body.chunkPairs.length) pairFilter.chunkPairs = body.chunkPairs.map(String);
+  if (Number(body.lowestSimilarity) > 0) pairFilter.lowestSimilarity = Number(body.lowestSimilarity);
+  if (Number(body.topSimilarity) > 0) pairFilter.topSimilarity = Number(body.topSimilarity);
+  if (Number(body.limit) > 0) pairFilter.limit = Number(body.limit);
   const manifestExists = (() => {
     try {
+      if (isCrossChunk) return fs.existsSync(crossChunkOutputPaths(outDir).manifest);
       return fs.existsSync(path.join(outDir, isStageA ? "manifest.json" : outputPaths(outDir, runName).manifest));
     } catch {
       return false;
@@ -189,6 +213,24 @@ function startProcess(body, res) {
           files: written.manifest.files.map((f) => path.join(outDir, f)),
         };
         jobLog(job, `✓ 阶段 A 完成：保留 chunk 对 ${written.statistics.totals.retained}（判定 ${written.statistics.totals.checked}/${written.statistics.totals.candidates}，${overall.results.length} 个教材组合）`);
+      } else if (isCrossChunk) {
+        const result = await runCrossChunkSynthesis({
+          inputs,
+          mode,
+          outDir,
+          runName,
+          stage1Path,
+          pairFilter,
+          settings,
+          force,
+          signal,
+          log: (line) => jobLog(job, line),
+          onProgress: (progress) => {
+            job.progress = { ...(job.progress || {}), ...progress };
+          },
+        });
+        job.result = result;
+        jobLog(job, `✓ 跨 chunk 综合发现完成：retain ${result.counts.pairsRetained}/${result.counts.pairsProcessed} 对 · 主题 ${result.counts.themes} · 候选 ${result.counts.candidates} · 合格 ${result.counts.qualified}（reject ${result.counts.rejected} / uncertain ${result.counts.uncertain}）`);
       } else {
         const result = await runKnowledgeGroups({
           inputs,
@@ -239,12 +281,15 @@ function resolveRunDir(dir) {
   const hasOutput = (d) => {
     const name = runNameFromMeta(d) || path.basename(d).replace(/(-kg|-knowledge-groups)$/i, "");
     const p = outputPaths(d, name);
-    return fs.existsSync(p.relations) || fs.existsSync(p.meta) || fs.existsSync(p.partsDir);
+    return (
+      fs.existsSync(p.relations) || fs.existsSync(p.meta) || fs.existsSync(p.partsDir) ||
+      fs.existsSync(crossChunkOutputPaths(d).assessments) // Stage 2–5 综合发现产物也算有效运行
+    );
   };
   if (hasOutput(dir)) return { dir };
   // 统一目录约定下运行文件夹为固定项目名 chunks-knowledge-groups（教材内）或配对签名文件夹
   // （教材间，位于 cross book/chunks-knowledge-groups/ 下）；旧命名 *-kg / *-knowledge-groups / *-chunk-pairing 同样兼容
-  const RUN_DIR_RE = /(-kg$|-knowledge-groups$|-chunk-pairing$|chunks-knowledge-groups$|chunk-pairing$)/i;
+  const RUN_DIR_RE = /(-kg$|-knowledge-groups$|-chunk-pairing$|chunks-knowledge-groups$|chunk-pairing$|cross-chunk-synthesis$)/i;
   let subs = [];
   try {
     subs = fs
@@ -312,6 +357,49 @@ function browseRun(body, res) {
   // 阶段 A 产物（chunk-pairs/manifest，无 relations.jsonl）：返回阶段 A 视图
   const stageA = fs.existsSync(path.join(outDir, "chunk-pairs.jsonl"));
   const meta = readJson(paths.meta) || readJson(path.join(outDir, "manifest.json"));
+  // 跨 chunk 综合发现产物（cross-chunk-synthesis/ 子目录；目录本身是子目录时也直接识别）：
+  //   根目录无旧产物但有综合产物 → 综合视图；根目录两者都有 → 旧视图 + crossChunkDir 提示
+  const ccPaths = path.basename(outDir) === "cross-chunk-synthesis" ? crossChunkOutputPaths(path.dirname(outDir)) : crossChunkOutputPaths(outDir);
+  const hasCrossChunk = fs.existsSync(ccPaths.assessments);
+  const hasLegacy = !!meta || fs.existsSync(paths.relations);
+  if (hasCrossChunk && !hasLegacy && !stageA) {
+    const readCcJsonl = (file) => {
+      const rows = [];
+      try {
+        for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+          const s = line.trim();
+          if (!s) continue;
+          try {
+            rows.push(JSON.parse(s));
+          } catch { /* 坏行跳过 */ }
+        }
+      } catch { /* 不存在 */ }
+      return rows;
+    };
+    const ccMeta = readJson(ccPaths.meta);
+    return ok(res, {
+      stage: "cross_chunk_synthesis",
+      outDir,
+      crossChunkDir: ccPaths.base,
+      runName: (ccMeta && ccMeta.runName) || runName,
+      meta: ccMeta,
+      statistics: readJson(ccPaths.statistics),
+      assessments: readCcJsonl(ccPaths.assessments),
+      candidates: readCcJsonl(ccPaths.candidates),
+      verdicts: readCcJsonl(ccPaths.verdicts),
+      qualified: readCcJsonl(ccPaths.qualified),
+      rejected: readCcJsonl(ccPaths.rejected),
+      relations: [],
+      groups: [],
+      review: reviewSummary(outDir, "", "synthesis"),
+      files: {
+        audit: fs.existsSync(ccPaths.audit),
+        review: fs.existsSync(ccPaths.review),
+        qualified: true,
+        rejected: fs.existsSync(ccPaths.rejected),
+      },
+    });
+  }
   if (!meta && !fs.existsSync(paths.relations) && !stageA) return fail(res, 404, `该目录没有运行产物：${outDir}`);
   if (stageA) {
     const st = readJson(path.join(outDir, "statistics.json")) || {};
@@ -591,7 +679,7 @@ const server = http.createServer(async (req, res) => {
         if (!inputs.length) return fail(res, 400, "请先选择 -knowledge.jsonl 输入");
         const saved = loadState();
         const settings = sanitizeSettings({ ...saved.settings, ...(body.settings || {}) });
-        const preview = buildPromptPreview({ inputs, mode, settings });
+        const preview = buildPromptPreview({ inputs, mode, settings, stage1Path: String(body.stage1Path || "").trim() || undefined });
         if (preview.error) return fail(res, 400, preview.error);
         const outDir = String(body.outDir || "").trim();
         const file = outDir ? writePreviewFile(outDir, preview.markdown) : "";
@@ -601,12 +689,53 @@ const server = http.createServer(async (req, res) => {
       case "/api/browse":
         return browseRun(body, res);
 
+      case "/api/stage1-pairs": {
+        // 零 LLM：读取阶段 A 保留对清单（跨 chunk 综合发现前先看有哪些对可处理）
+        const stage1 = loadStage1RetainedPairs(String(body.stage1Path || "").trim());
+        if (stage1.error) return fail(res, 400, stage1.error);
+        const filter = {};
+        if (Number(body.lowestSimilarity) > 0) filter.lowestSimilarity = Number(body.lowestSimilarity);
+        if (Number(body.topSimilarity) > 0) filter.topSimilarity = Number(body.topSimilarity);
+        if (Number(body.limit) > 0) filter.limit = Number(body.limit);
+        const selected = selectStage1Pairs(stage1.pairs, filter);
+        // bundle 可用性预检（输入文件未给时跳过）
+        let bundleAvailable = null;
+        const inputs0 = normalizeInputs(body.files || []);
+        if (inputs0.length) {
+          const data = loadChunkBundles(inputs0);
+          if (!data.error) {
+            bundleAvailable = {
+              total: selected.length,
+              available: selected.filter((p) => data.bundlesByKey.has(p.chunkKeyA) && data.bundlesByKey.has(p.chunkKeyB)).length,
+            };
+          }
+        }
+        return ok(res, {
+          stage1Path: stage1.retainedPath,
+          totalPairs: stage1.pairs.length,
+          selectedCount: selected.length,
+          bundleAvailable,
+          pairs: selected.map((p) => ({
+            pairId: p.pairId,
+            chunkA: p.chunkA,
+            chunkB: p.chunkB,
+            documentA: p.documentA,
+            documentB: p.documentB,
+            chapterA: p.chapterA,
+            chapterB: p.chapterB,
+            similarity: p.similarity,
+            connectionBasis: p.connectionBasis,
+            reason: p.stage1Reason,
+          })),
+        });
+      }
+
       case "/api/review": {
         const outDir = String(body.outDir || "").trim();
         const runName = String(body.runName || "").trim() || path.basename(outDir).replace(/(-kg|-knowledge-groups)$/i, "");
         const result = applyManualReview({ outDir, runName, kind: body.kind, id: body.id, action: body.action, note: body.note });
         if (!result.ok) return fail(res, 400, result.error);
-        return ok(res, { review: reviewSummary(outDir, runName) });
+        return ok(res, { review: reviewSummary(outDir, runName, body.kind) });
       }
 
       case "/api/open-dir": {
@@ -628,15 +757,14 @@ const server = http.createServer(async (req, res) => {
 
 function flowDescription() {
   return [
-    "读取上游 md-chunks-factual 的 -knowledge.jsonl（知识点 + 显式关系；质量把关在上游）",
-    "知识点标准化与确定性去重（仅同文档 proposition 重复）",
-    "候选总体：教材内单一配对池 C(N,2)（不按 chunk/章节分层）；教材间每教材组合一层",
-    "统计抽样（uniform_random / anchor_guided / diversity 三通道混合 + 配额 + 动态调整）",
-    "LLM 成对关系验证（explicit / derived / hypothesis / rejected，批间错误隔离，候选级缓存）",
-    "每条候选逐对记录 chunk 来源（chunkId/chunkIndex）与是否跨 chunk / 跨章",
-    "验证关系图（hypothesis 边独立保存）→ 组候选发现（路径/汇聚/发散/反馈，3-5 节点）",
-    "LLM 组整合验证（+可选 judge 复核）",
-    "产物落盘：relations/groups/candidates.jsonl + statistics + audit.md + review.md",
+    "阶段 A：读取上游 md-chunks-factual 的 -chunk-knowledge.jsonl（chunk 整体概括），词法/语义初筛 + LLM 判定保留对（retain/reject/uncertain）",
+    "阶段 B 新主流程（Stage 2–5 跨 chunk 综合知识点发现）：读取 Stage 1 保留对 + 双方 -knowledge.jsonl 完整知识包（整体概括 + 全部单块知识点 + 数学目标）",
+    "Stage 2+3：每对一次性输入双方完整 inventory，识别真实跨 chunk 桥接主题（共同变量/机制/驱动/方法/互补/约束）并完成二次筛选（retain/reject/uncertain）",
+    "Stage 4：以桥接主题为引导生成 0..N 个跨 chunk 综合知识点候选（双侧贡献必须可追溯到具体 K 节点；反事实检验）",
+    "Stage 5：独立 judge 七维度审核 + 硬性条件（非拼接/双侧实质贡献/科学正确），revise 至多修订一轮重审终局；合格知识点写入 qualified-knowledge.jsonl",
+    "旧节点级全局配对流程保留为兼容/探索模式：知识点标准化 → 候选总体 → 三通道统计抽样 → LLM 成对验证 → 关系图 → 3–5 节点组整合验证",
+    "产物与审计：阶段 A 在 chunk-pairing/；Stage 2–5 在 cross-chunk-synthesis/（assessments/candidates/verdicts/qualified/rejected + statistics + audit + review）；旧模式在根目录 relations/groups/candidates",
+    "断点续跑：内容寻址缓存（inventoryHash + promptMd5 + 模型签名 + 策略版本），人工审阅状态 review-state.json 重跑不覆盖",
   ];
 }
 

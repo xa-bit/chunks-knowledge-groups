@@ -9,7 +9,7 @@
 <body>
   <header class="app-header">
     <h1>🔗 chunks-knowledge-groups</h1>
-    <p class="subtitle">科学知识点关系与知识组发现：读取 md-chunks-factual 的 <code>-knowledge.jsonl</code>，统计分层混合抽样探索候选配对（教材内 / 教材间），LLM 验证科学关系（explicit / derived / hypothesis / rejected），构建关系图并整合 3–5 点知识组，产物含 relations/groups/candidates JSONL + 统计 + 审计报告</p>
+    <p class="subtitle">科学知识跨 chunk 综合发现：阶段 A 用 chunk 整体概括配对初筛（-chunk-knowledge.jsonl）；主流程 Stage 2–5 对每个保留对一次性输入双方完整知识包（整体概括 + 全部单块知识点 + 数学目标），LLM 识别桥接主题 → 生成跨 chunk 综合知识点 → 独立 judge 七维度审核；旧节点级配对 + 3–5 点知识组保留为兼容探索模式</p>
     <details id="about-panel" class="about-panel">
       <summary>项目结构与运行流程</summary>
       <div id="about-body" class="about-body">加载中…</div>
@@ -21,8 +21,39 @@
     <section class="card">
       <h2>任务</h2>
       <div class="scope-bar">
-        <label class="radio-field"><input type="radio" name="kg-mode" value="within-document" checked /> 教材内（一份 -knowledge.jsonl：同 chunk / 跨 chunk / 跨章节）</label>
+        <label class="radio-field"><input type="radio" name="kg-mode" value="within-document" checked /> 教材内（一份输入：同 chunk / 跨 chunk / 跨章节）</label>
         <label class="radio-field"><input type="radio" name="kg-mode" value="cross-document" /> 教材间（两份及以上：只搜不同教材间的配对）</label>
+      </div>
+      <div class="scope-bar" style="margin-top: 6px">
+        <span class="field-label" style="margin: 0">运行阶段：</span>
+        <select id="stage-select" class="browser-select" style="max-width: 460px">
+          <option value="auto">自动（输入 -chunk-knowledge.jsonl → 阶段 A 初筛；-knowledge.jsonl → 阶段 B 旧节点级配对模式）</option>
+          <option value="cross-chunk">跨 chunk 综合知识点发现（Stage 2–5 新主流程：阶段 A 保留对 + 完整知识包 → 桥接主题 → 综合知识点 → judge 审核）</option>
+        </select>
+      </div>
+
+      <div id="crosschunk-box" class="hidden">
+        <div class="settings-grid">
+          <label class="field">
+            <span>Stage 1 保留对（retained-pairs.jsonl 或 chunk-pairing 目录；留空 = 输出目录下 chunk-pairing/）</span>
+            <div class="field-row">
+              <input type="text" id="cc-stage1" placeholder="<教材>/chunks-knowledge-groups/chunk-pairing" style="width: 420px" />
+              <button id="cc-stage1-pick-btn" class="secondary mini" type="button">选择…</button>
+            </div>
+          </label>
+        </div>
+        <div class="check-grid">
+          <label class="field"><span>相关性最低 N 对（实验弱关联；0 = 不启用）</span><input type="text" id="cc-lowest" style="width: 80px" value="0" /></label>
+          <label class="field"><span>相关性最高 N 对（0 = 不启用）</span><input type="text" id="cc-top" style="width: 80px" value="0" /></label>
+          <label class="field"><span>最多处理 N 对（0 = 不限）</span><input type="text" id="cc-limit" style="width: 80px" value="0" /></label>
+          <label class="field"><span>指定 pairId（逗号分隔，可组合）</span><input type="text" id="cc-pairids" placeholder="CP-xxx,CP-yyy" style="width: 200px" /></label>
+          <label class="field"><span>指定 chunk 对（逗号分隔，如 chunk-003:chunk-030）</span><input type="text" id="cc-chunkpairs" placeholder="chunk-003:chunk-030" style="width: 220px" /></label>
+        </div>
+        <div class="download-bar" style="margin-top: 8px">
+          <button id="cc-stage1-view-btn" class="secondary" type="button">查看 Stage 1 保留对（零 LLM）</button>
+          <span id="cc-stage1-summary" class="summary"></span>
+        </div>
+        <div id="cc-stage1-preview" class="hidden"></div>
       </div>
 
       <div id="folder-box">
@@ -118,9 +149,14 @@
       </div>
       <div id="browse-layout" class="browse-layout hidden">
         <div>
+          <h3 class="field-label" id="relation-list-title">关系</h3>
           <ul id="relation-list" class="chunk-list"></ul>
           <h3 class="field-label">多知识组</h3>
           <ul id="group-list" class="chunk-list" style="max-height: 280px"></ul>
+          <h3 id="qualified-list-title" class="field-label hidden">✅ 合格综合知识点</h3>
+          <ul id="qualified-list" class="chunk-list hidden" style="max-height: 300px"></ul>
+          <h3 id="assessment-list-title" class="field-label hidden">chunk 对（Stage 2/3 判定）</h3>
+          <ul id="assessment-list" class="chunk-list hidden" style="max-height: 260px"></ul>
         </div>
         <div id="detail-pane" class="chunk-detail"></div>
       </div>
@@ -209,7 +245,18 @@
         <label class="field"><span>低池随机探索预算（0 = 不限）</span><input type="text" id="cp-max-low" style="width: 90px" value="0" /></label>
       </div>
 
-      <h3 class="field-label">阶段 B：知识点配对</h3>
+      <h3 class="field-label">阶段 B · 跨 chunk 综合知识点发现（Stage 2–5 主流程）</h3>
+      <div class="check-grid">
+        <label class="field"><span>Stage 5 审核模型槽位（建议 judge 配置独立模型）</span>
+          <select id="cc-judge" class="browser-select"><option value="judge">judge</option><option value="primary">primary（与生成相同，仅应急）</option></select>
+        </label>
+        <label class="field"><span>双方 inventory 字符预算（超限自动分批覆盖，零丢弃）</span><input type="text" id="cc-inv-budget" style="width: 90px" value="24000" /></label>
+        <label class="field"><span>revise 修订轮数上限（0–2，默认 1）</span><input type="text" id="cc-rev-rounds" style="width: 60px" value="1" /></label>
+        <label class="field"><span>token 预算上限（0 = 不限）</span><input type="text" id="cc-budget" style="width: 90px" value="0" /></label>
+        <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="cc-ctx" checked /> 审核时附带 chunk 正文（复用下方截断字符数）</label>
+      </div>
+
+      <h3 class="field-label">阶段 B：知识点配对（旧节点级配对模式，保留为兼容/探索）</h3>
       <div class="check-grid">
         <label class="checkbox-field"><input type="checkbox" id="st-pair-review" /> 关系二次复核（judge 复核 accepted/hypothesis，批 <input type="text" id="st-pair-review-bs" style="width: 46px" value="8" />）</label>
         <label class="checkbox-field"><input type="checkbox" id="st-groups" checked /> 多知识组发现与整合验证（primary，批 <input type="text" id="st-group-bs" style="width: 46px" value="4" />）</label>

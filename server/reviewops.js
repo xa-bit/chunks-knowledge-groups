@@ -3,15 +3,24 @@
 /**
  * 人工审阅操作（Web API）：
  * - 审阅状态独立保存在 <run>-kg/review-state.json，重跑不覆盖；
- * - 同时把 manualReview/reviewStatus 回写进 relations.jsonl / groups.jsonl 对应行；
+ *   跨 chunk 综合知识点的状态保存在 cross-chunk-synthesis/review-state.json（键前缀 synthesis:）。
+ * - 同时把 manualReview/reviewStatus 回写进 relations.jsonl / groups.jsonl /
+ *   cross-chunk-synthesis/qualified-knowledge.jsonl 对应行；
  * - 人工审阅不能修改原始知识点或伪造证据——只允许 accept/reject/mark_pending/note。
  */
 
 const fs = require("fs");
 const path = require("path");
-const { outputPaths } = require("./scanner");
+const { outputPaths, crossChunkOutputPaths } = require("./scanner");
 
 const ACTIONS = ["accept", "reject", "mark_pending", "note"];
+
+/** synthesis 审阅目标目录：outDir 可传项目产物根（<教材>/chunks-knowledge-groups/）或
+ *  cross-chunk-synthesis/ 子目录本身，统一归一到后者 */
+function crossChunkTarget(outDir) {
+  const d = String(outDir || "");
+  return path.basename(d) === "cross-chunk-synthesis" ? d : path.join(d, "cross-chunk-synthesis");
+}
 
 /** 读写 review-state.json */
 function loadReviewState(reviewStatePath) {
@@ -50,41 +59,55 @@ function rewriteJsonlRows(file, keyField, id, patch) {
 
 /**
  * 应用一次人工审阅。
- * @param {Object} p {outDir, runName, kind: "relation"|"group", id, action, note}
+ * @param {Object} p {outDir, runName, kind: "relation"|"group"|"synthesis", id, action, note}
+ *   kind=synthesis 时 outDir 指向项目产物根（如 <教材>/chunks-knowledge-groups/），
+ *   实际目标为 cross-chunk-synthesis/review-state.json + qualified-knowledge.jsonl。
  * @returns {ok, reviewState, updatedFiles}
  */
 function applyManualReview({ outDir, runName, kind, id, action, note = "" }) {
-  const paths = outputPaths(outDir, runName);
   if (!ACTIONS.includes(action)) return { ok: false, error: `无效 action：${action}（允许 ${ACTIONS.join("/")}）` };
-  if (kind !== "relation" && kind !== "group") return { ok: false, error: `无效 kind：${kind}` };
-  const idField = kind === "group" ? "groupId" : "relationId";
+  if (kind !== "relation" && kind !== "group" && kind !== "synthesis") return { ok: false, error: `无效 kind：${kind}` };
+  const idField = kind === "group" ? "groupId" : kind === "synthesis" ? "synthesisId" : "relationId";
   const key = `${kind}:${id}`;
 
-  const state = loadReviewState(paths.reviewState);
-  state[key] = { action, note: String(note || "").slice(0, 500), at: new Date().toISOString() };
-  // note 之外的空操作不覆盖已有动作；mark_pending 可撤销 accept/reject
-  saveReviewState(paths.reviewState, state);
-
-  const patch = { manualReview: { action, note: String(note || "").slice(0, 500), at: state[key].at } };
+  const patch = { manualReview: { action, note: String(note || "").slice(0, 500), at: new Date().toISOString() } };
   if (action === "accept") patch.reviewStatus = "manual_accepted";
   else if (action === "reject") patch.reviewStatus = "manual_rejected";
   else if (action === "mark_pending") patch.reviewStatus = "manual_pending";
 
+  if (kind === "synthesis") {
+    const base = crossChunkTarget(outDir);
+    const state = loadReviewState(path.join(base, "review-state.json"));
+    state[key] = { action, note: String(note || "").slice(0, 500), at: new Date().toISOString() };
+    saveReviewState(path.join(base, "review-state.json"), state);
+    const files = [];
+    const rowsFile = path.join(base, "qualified-knowledge.jsonl");
+    if (fs.existsSync(rowsFile)) {
+      const n = rewriteJsonlRows(rowsFile, idField, id, patch);
+      if (n) files.push(path.basename(rowsFile));
+    }
+    return { ok: true, reviewState: state, updatedFiles: files };
+  }
+
+  const target = outputPaths(outDir, runName);
+  const state = loadReviewState(target.reviewState);
+  state[key] = { action, note: String(note || "").slice(0, 500), at: new Date().toISOString() };
+  // note 之外的空操作不覆盖已有动作；mark_pending 可撤销 accept/reject
+  saveReviewState(target.reviewState, state);
+
   const files = [];
-  const relFile = paths.relations;
-  const grpFile = paths.groups;
-  const target = kind === "group" ? grpFile : relFile;
-  if (fs.existsSync(target)) {
-    const n = rewriteJsonlRows(target, idField, id, patch);
-    if (n) files.push(path.basename(target));
+  const rowsFile = kind === "group" ? target.groups : target.relations;
+  if (fs.existsSync(rowsFile)) {
+    const n = rewriteJsonlRows(rowsFile, idField, id, patch);
+    if (n) files.push(path.basename(rowsFile));
   }
   return { ok: true, reviewState: state, updatedFiles: files };
 }
 
-/** 审阅统计（浏览页顶栏） */
-function reviewSummary(outDir, runName) {
-  const paths = outputPaths(outDir, runName);
-  const state = loadReviewState(paths.reviewState);
+/** 审阅统计（浏览页顶栏）；kind=synthesis 时读 cross-chunk-synthesis/review-state.json */
+function reviewSummary(outDir, runName, kind) {
+  const statePath = kind === "synthesis" ? path.join(crossChunkTarget(outDir), "review-state.json") : outputPaths(outDir, runName).reviewState;
+  const state = loadReviewState(statePath);
   const counts = { accept: 0, reject: 0, mark_pending: 0, note: 0 };
   for (const v of Object.values(state)) {
     if (counts[v.action] !== undefined) counts[v.action]++;
